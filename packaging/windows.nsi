@@ -1,10 +1,11 @@
 Unicode true
 !include "MUI2.nsh"
+!define ROOTDIR "${__FILEDIR__}\.."
 !ifndef VERSION
   !define VERSION "1.0.0"
 !endif
 Name "NEXUS Coordinate Finder"
-OutFile "../dist/NEXUS-${VERSION}-windows-x64-setup.exe"
+OutFile "${ROOTDIR}\dist\NEXUS-${VERSION}-windows-x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\NEXUS"
 RequestExecutionLevel user
 !insertmacro MUI_PAGE_WELCOME
@@ -15,7 +16,7 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "English"
 Section "NEXUS"
   SetOutPath "$INSTDIR"
-  File /r "../dist/NEXUS/*"
+  File /r "${ROOTDIR}\dist\NEXUS\*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\NEXUS"
   CreateShortcut "$SMPROGRAMS\NEXUS\NEXUS.lnk" "$INSTDIR\NEXUS.exe"
