@@ -4,6 +4,7 @@ project(nexus_seedmapper C)
 if(NOT DEFINED CUBIOMES_ROOT)
   message(FATAL_ERROR "CUBIOMES_ROOT is required.")
 endif()
+file(TO_CMAKE_PATH "${CUBIOMES_ROOT}" CUBIOMES_ROOT)
 
 if(NOT EXISTS "${CUBIOMES_ROOT}/biomes.h" OR
    NOT EXISTS "${CUBIOMES_ROOT}/generator.h")

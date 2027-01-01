@@ -2,6 +2,14 @@ name: Build and publish installers
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 permissions:
   contents: read
 jobs:
@@ -9,6 +17,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -27,7 +37,8 @@ jobs:
           $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
           cargo build --release --locked --manifest-path engines/CoordsFinder/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake -S engines/SeedMapper/native -B engines/SeedMapper/native/build -G "MinGW Makefiles" "-DCUBIOMES_ROOT=$pwd/engines/SeedMapper/vendor/cubiomes" -DCMAKE_BUILD_TYPE=Release
+          $root = $pwd.Path.Replace('\', '/')
+          cmake -S engines/SeedMapper/native -B engines/SeedMapper/native/build -G "MinGW Makefiles" "-DCUBIOMES_ROOT=$root/engines/SeedMapper/vendor/cubiomes" -DCMAKE_BUILD_TYPE=Release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build engines/SeedMapper/native/build --parallel 4
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -53,7 +64,7 @@ jobs:
         run: |
           choco install nsis --yes --no-progress
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $version = $env:RELEASE_TAG.TrimStart('v')
           & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" "/DVERSION=$version" packaging/windows.nsi
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
@@ -67,6 +78,8 @@ jobs:
       QT_QPA_PLATFORM: offscreen
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -95,7 +108,7 @@ jobs:
       - name: Smoke test bundle
         run: ./dist/NEXUS/NEXUS --self-test "$RUNNER_TEMP/nexus-smoke.json" && cat "$RUNNER_TEMP/nexus-smoke.json"
       - name: Build Debian installer
-        run: bash packaging/build_deb.sh "${GITHUB_REF_NAME#v}"
+        run: bash packaging/build_deb.sh "${RELEASE_TAG#v}"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-installer
@@ -108,6 +121,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/download-artifact@v4
         with:
           path: installers
@@ -117,4 +132,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" installers/* --verify-tag --title "NEXUS $GITHUB_REF_NAME" --notes-file packaging/RELEASE_NOTES.md
+          gh release create "$RELEASE_TAG" installers/* --verify-tag --title "NEXUS $RELEASE_TAG" --notes-file packaging/RELEASE_NOTES.md

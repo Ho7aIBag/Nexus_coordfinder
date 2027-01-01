@@ -31,7 +31,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(report['vision_diagnostics']['image_size'], [64, 64])
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=core.ROOT / 'projects')
+        self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name)
         # Synthetic unit-test scene using the actual imported texture reference.
