@@ -14,9 +14,9 @@ if not dest.is_dir() or any(p.name != '.git' for p in dest.iterdir()):
     raise SystemExit('Destination must be an empty directory or checkout')
 
 fixed = [
-    '.gitignore', '.gitattributes', 'README.md', 'requirements.txt', 'NEXUS.py', 'NEXUS.spec',
+    '.gitignore', '.gitattributes', 'README.md', 'LICENSE', 'requirements.txt', 'NEXUS.py', 'NEXUS.spec',
     'nexus_core.py', 'nexus_ui.py', 'nexus_vision.py', 'nexus_biomes.py',
-    'nexus_selftest.py', '.github/workflows/release.yml',
+    'nexus_selftest.py', 'nexus_credentials.py', '.github/workflows/release.yml',
     'engines/CloudFinder/cf.py', 'engines/CloudFinder/clouds.png',
     'engines/CloudFinder/LICENSE', 'engines/CloudFinder/README.md',
     'engines/CoordsFinder/Cargo.toml', 'engines/CoordsFinder/Cargo.lock',

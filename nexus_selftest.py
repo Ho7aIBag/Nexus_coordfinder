@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 import os
+import importlib
+from importlib.metadata import version
 
 import nexus_core as core
 
@@ -12,6 +14,11 @@ import nexus_core as core
 def main(args):
     report = {}
     try:
+        report['keyring'] = version('keyring')
+        if sys.platform == 'win32':
+            importlib.import_module('keyring.backends.Windows')
+        elif sys.platform.startswith('linux'):
+            importlib.import_module('keyring.backends.SecretService')
         coords = core.ENGINES / 'CoordsFinder' / 'bin' / ('coordsfinder.exe' if os.name == 'nt' else 'coordsfinder')
         result = subprocess.run([str(coords), '--help'], capture_output=True, timeout=30)
         if result.returncode:

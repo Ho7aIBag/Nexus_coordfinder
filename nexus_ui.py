@@ -3,10 +3,12 @@ from datetime import datetime
 from io import BytesIO
 import json
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 import zipfile
 
 from PIL import Image
@@ -19,10 +21,11 @@ from PySide6.QtWidgets import (
     QCheckBox, QGroupBox, QTabWidget,
 )
 import nexus_core as core
+from nexus_credentials import Credentials
 
 CONFIG = core.DATA_ROOT / 'nexus_config.json'
 SESSION = core.DATA_ROOT / 'projects' / 'session'
-_config_backed_up = False
+CREDENTIALS = Credentials()
 DEFAULTS = dict(gemini_api_key='', groq_api_key='', openrouter_api_key='',
     gemini_model='gemini-2.5-flash', groq_model='meta-llama/llama-4-scout-17b-16e-instruct',
     openrouter_model='google/gemini-2.5-flash', seed='',
@@ -32,21 +35,33 @@ DEFAULTS = dict(gemini_api_key='', groq_api_key='', openrouter_api_key='',
 
 def load_config():
     try:
-        return {**DEFAULTS, **json.loads(CONFIG.read_text(encoding='utf-8'))}
+        raw = {**DEFAULTS, **json.loads(CONFIG.read_text(encoding='utf-8'))}
     except (OSError, ValueError, TypeError):
-        return DEFAULTS.copy()
+        raw = DEFAULTS.copy()
+    result, migrated = CREDENTIALS.load(raw)
+    if migrated:
+        try:
+            _write_config(CREDENTIALS.public_config(raw))
+        except OSError:
+            CREDENTIALS.notice = ('Keys were copied to the OS vault, but the legacy config '
+                                  'could not be cleaned. Check file permissions.')
+    return result
+
+
+def _write_config(cfg):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='nexus-', suffix='.tmp', dir=CONFIG.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(cfg, stream, indent=2)
+        temporary.replace(CONFIG)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def save_config(cfg):
-    global _config_backed_up
-    if CONFIG.exists() and not _config_backed_up:
-        stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-        shutil.copy2(CONFIG, CONFIG.with_name(CONFIG.name + '.' + stamp + '.bak'))
-        _config_backed_up = True
-    temporary = CONFIG.with_name(CONFIG.name + '.tmp')
-    temporary.write_text(json.dumps(cfg, indent=2), encoding='utf-8')
-    temporary.replace(CONFIG)
-    _config_backed_up = True
+    _write_config(CREDENTIALS.save(cfg))
 
 
 def save_session_image(data):
@@ -148,13 +163,20 @@ class ProviderDialog(AutoSaveDialog):
         if selected in core.PROVIDERS:
             self.tabs.setCurrentIndex(core.PROVIDERS.index(selected))
         layout.addWidget(self.tabs)
-        layout.addWidget(QLabel('Keys are stored locally in nexus_config.json as plaintext.'))
+        self.storage_status = QLabel(CREDENTIALS.notice or 'Keys are stored in the OS credential manager.')
+        self.storage_status.setWordWrap(True)
+        layout.addWidget(self.storage_status)
         save = QPushButton('Done · changes save automatically')
         save.clicked.connect(self.accept)
         layout.addWidget(save)
         signals = [signal for toggle, key, model in self.fields.values()
                    for signal in (toggle.toggled, key.textChanged, model.textChanged)]
         self.setup_autosave(cfg, parent, signals)
+
+    def save_changes(self, show_error):
+        saved = super().save_changes(show_error)
+        self.storage_status.setText(CREDENTIALS.notice or 'Keys are stored in the OS credential manager.')
+        return saved
 
     def snapshot(self):
         result = dict(self.cfg)
@@ -441,6 +463,8 @@ class Nexus(QMainWindow):
                     self.set_image(image, restore=True)
             except (OSError, ValueError):
                 self.status.setText('Saved screenshot could not be restored.')
+        if CREDENTIALS.notice:
+            self.status.setText(CREDENTIALS.notice)
 
     def refresh(self):
         refs = sum((core.REFERENCES / (n + '.png')).is_file()
@@ -463,6 +487,8 @@ class Nexus(QMainWindow):
             save_config(cfg)
             self.cfg = cfg
             self.refresh()
+            if CREDENTIALS.notice:
+                self.status.setText(CREDENTIALS.notice)
             return True
         except OSError as exc:
             QMessageBox.warning(self, 'Settings', str(exc))

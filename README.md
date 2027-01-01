@@ -29,7 +29,7 @@ detail.
   On a compatible Debian-based system, install it with:
 
 ~~~bash
-sudo apt install ./NEXUS-1.0.0-linux-amd64.deb
+sudo apt install ./NEXUS-1.1.0-linux-amd64.deb
 ~~~
 
 The installers include Python and the native engines. They are unsigned, so
@@ -56,10 +56,16 @@ Configured vision providers receive screenshots when analysis runs. A second
 request may be made for an enlarged terrain crop. Disable automatic analysis
 in Settings if you want to review an image before sending it.
 
-Settings, API keys and saved screenshots are stored locally. API keys are
-stored in the local configuration file in plaintext. Do not share that file
-or unredacted reports. The installers contain no API keys, saved screenshots,
-world settings or Minecraft textures.
+Settings and saved screenshots are stored locally. API keys are stored in the
+OS credential manager on Windows or a supported system credential service on
+Linux. If the service is unavailable, new keys are kept for the current session
+only. Existing plaintext keys are migrated after the vault write is verified.
+If migration fails, the old config remains until migration succeeds. Older
+config backups may still contain plaintext keys; review and remove them
+securely when no longer needed. Do not share unredacted reports.
+
+The installers contain no API keys, saved screenshots, world settings or
+Minecraft textures.
 
 ## Build and develop
 
@@ -95,8 +101,9 @@ python -m unittest discover -s engines/SeedMapper/tests -v
 - `packaging/` — installer and bundle scripts
 - `tests/` — application tests
 
-## Attribution
+## License and attribution
 
-Bundled engines retain their respective licenses in their directories.
+NEXUS is distributed under the [MIT License](LICENSE). Bundled engines retain
+their respective licenses in their directories.
 Minecraft is the property of its respective owners. NEXUS is an independent
 project.
