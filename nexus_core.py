@@ -23,8 +23,17 @@ from PIL import Image
 import requests
 
 ROOT = Path(__file__).resolve().parent
+FROZEN = bool(getattr(sys, 'frozen', False))
+if FROZEN:
+    if os.name == 'nt':
+        DATA_ROOT = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'NEXUS'
+    else:
+        DATA_ROOT = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local' / 'share')) / 'nexus'
+    DATA_ROOT.mkdir(parents=True, exist_ok=True)
+else:
+    DATA_ROOT = ROOT
 ENGINES = ROOT / 'engines'
-REFERENCES = ROOT / 'assets' / 'vanilla'
+REFERENCES = DATA_ROOT / 'assets' / 'vanilla'
 PROVIDERS = ('Gemini', 'Groq', 'OpenRouter')
 TOP_TEXTURES = {
     'stone': 'stone', 'dirt': 'dirt', 'grass_block': 'grass_block_top',
@@ -695,7 +704,7 @@ class ScanFailure(RuntimeError):
 
 
 def run_coords(evidence, cfg, run_dir, notify=lambda _: None):
-    exe = ENGINES / 'CoordsFinder' / 'bin' / 'coordsfinder.exe'
+    exe = ENGINES / 'CoordsFinder' / 'bin' / ('coordsfinder.exe' if os.name == 'nt' else 'coordsfinder')
     if not exe.is_file():
         raise RuntimeError('CoordsFinder executable missing')
     config = run_dir / 'search.conf'
@@ -706,7 +715,7 @@ def run_coords(evidence, cfg, run_dir, notify=lambda _: None):
     fingerprint = hashlib.sha256(exe.read_bytes()).hexdigest()
     cache_key = hashlib.sha256(json.dumps([1, fingerprint, config.read_text(encoding='utf-8'),
                                             backend, cfg['threads']], sort_keys=True).encode()).hexdigest()
-    cache_dir = ROOT / 'projects' / 'scan_cache'
+    cache_dir = DATA_ROOT / 'projects' / 'scan_cache'
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file = cache_dir / (cache_key + '.json')
     if cache_file.is_file():
@@ -776,7 +785,8 @@ def run_cloud(clouds, spawn_range, run_dir):
     inp, out = run_dir / 'cloud_pattern.txt', run_dir / 'cloud_output.json'
     inp.write_text('\n'.join(clouds[0]['rows']) + '\n', encoding='utf-8')
     cli = ENGINES / 'CloudFinder' / 'cf.py'
-    code, detail = run_process([sys.executable, str(cli), '--pattern-file', str(inp),
+    worker = [sys.executable, '--cloud-worker'] if FROZEN else [sys.executable, str(cli)]
+    code, detail = run_process([*worker, '--pattern-file', str(inp),
         '--json-output', str(out), '--view', clouds[0]['view'], '--spawn-range', str(int(spawn_range))],
         ROOT, run_dir / 'cloud.log', 120, lambda _: None)
     if code or not out.is_file():
@@ -822,6 +832,8 @@ def structure_context(engine, x, z, cache, kind='village'):
 
 
 def analyze_seed(matches, evidence, seed, notify=lambda _: None):
+    if seed is None or str(seed).strip() == '':
+        return {'status': 'skipped: configure your world seed', 'results': []}
     try:
         adapter = load_seed_adapter()
         rows, sample_cache, structure_cache = [], {}, {}
@@ -878,6 +890,8 @@ def explore_seed_biomes(results, cfg, notify=lambda _: None, allow_single=False)
     pairs = inferred_pairs(results, allow_single=allow_single)
     if not pairs:
         return {'status': 'skipped: no corroborated biome boundaries', 'results': [], 'leads': []}
+    if cfg.get('seed') is None or str(cfg.get('seed')).strip() == '':
+        return {'status': 'skipped: configure your world seed', 'results': [], 'leads': []}
     try:
         adapter = load_seed_adapter()
         with adapter.SeedMapperEngine(seed=int(cfg['seed'])) as engine:
@@ -1137,7 +1151,7 @@ def analyze(image, cfg, notify=lambda _: None):
             evidence['clouds'] = [mask]
     diagnostics = texture_search_diagnostics(image, results, diagnostics)
     notify(f"Validated {len(evidence['textures'])} texture observations")
-    root = ROOT / 'projects'
+    root = DATA_ROOT / 'projects'
     root.mkdir(exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix='nexus_', dir=root))
     if source_view:
@@ -1217,5 +1231,5 @@ def analyze(image, cfg, notify=lambda _: None):
     if report['coordsfinder'].get('truncated'):
         report['verification'] += ' (candidate limit reached; ranking incomplete)'
     (run_dir / 'evidence.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
-    (ROOT / 'last_evidence.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+    (DATA_ROOT / 'last_evidence.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     return report

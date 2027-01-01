@@ -20,12 +20,12 @@ from PySide6.QtWidgets import (
 )
 import nexus_core as core
 
-CONFIG = core.ROOT / 'nexus_config.json'
-SESSION = core.ROOT / 'projects' / 'session'
+CONFIG = core.DATA_ROOT / 'nexus_config.json'
+SESSION = core.DATA_ROOT / 'projects' / 'session'
 _config_backed_up = False
 DEFAULTS = dict(gemini_api_key='', groq_api_key='', openrouter_api_key='',
     gemini_model='gemini-2.5-flash', groq_model='meta-llama/llama-4-scout-17b-16e-instruct',
-    openrouter_model='google/gemini-2.5-flash', seed='-4783920156847361029',
+    openrouter_model='google/gemini-2.5-flash', seed='',
     x_min=-100000, x_max=100000, y_min=-64, y_max=320, z_min=-100000, z_max=100000,
     threads=4, spawn_range=10000, gpu_tile=2048, scan_timeout=3600, backend='auto',
     provider_enabled={}, auto_analyze=True)
@@ -250,8 +250,8 @@ class Settings(AutoSaveDialog):
             if key in ('x_min', 'x_max', 'y_min', 'y_max', 'z_min', 'z_max'):
                 value = int(value)
             result[key] = value
-        seed = int(result['seed'])
-        if not -(1 << 63) <= seed < (1 << 63):
+        seed = int(result['seed']) if result['seed'] else None
+        if seed is not None and not -(1 << 63) <= seed < (1 << 63):
             raise ValueError('Seed must be a signed 64-bit integer')
         for axis in 'xyz':
             if result[axis+'_min'] >= result[axis+'_max']:

@@ -20,7 +20,7 @@ class AdapterTests(unittest.TestCase):
             mod.SeedMapperEngine(library_path=str(MODULE.parent / "missing.dll"))
 
     def test_seed_constant_is_signed_world_seed(self):
-        self.assertEqual(mod.DEFAULT_SEED, -4783920156847361029)
+        self.assertEqual(mod.DEFAULT_SEED, 0)
 
 if __name__ == "__main__":
     unittest.main()

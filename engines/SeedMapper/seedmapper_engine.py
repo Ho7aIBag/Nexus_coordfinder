@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_SEED = -4783920156847361029
+DEFAULT_SEED = 0
 ABI_VERSION = 1
 
 class EngineUnavailableError(RuntimeError):
@@ -21,7 +21,9 @@ class EngineCallError(RuntimeError):
     pass
 
 def _candidate_libraries():
-    names = ("nexus_seedmapper.dll", "libnexus_seedmapper.dll")
+    names = ("nexus_seedmapper.dll", "libnexus_seedmapper.dll",
+             "nexus_seedmapper.so", "libnexus_seedmapper.so",
+             "nexus_seedmapper.dylib", "libnexus_seedmapper.dylib")
     dirs = (
         HERE / "native" / "build",
         HERE / "native" / "build" / "Release",
