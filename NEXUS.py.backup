@@ -1,0 +1,511 @@
+from __future__ import annotations
+import sys, os, json, re, base64, mimetypes, subprocess, tempfile, importlib.util, traceback
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import requests
+from PIL import Image
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QPushButton, QLabel, QFileDialog, QLineEdit, QMessageBox, QTextEdit,
+    QPlainTextEdit, QComboBox, QSpinBox, QGroupBox, QFormLayout, QCheckBox,
+    QProgressBar, QSplitter
+)
+
+ROOT = Path(__file__).resolve().parent
+ENGINES = ROOT / "engines"
+CONFIG_PATH = ROOT / "nexus_config.json"
+DEFAULT_SEED = -4783920156847361029
+DEFAULTS = {
+    "gemini_api_key": "", "groq_api_key": "",
+    "gemini_model": "gemini-2.5-flash",
+    "groq_model": "meta-llama/llama-4-scout-17b-16e-instruct",
+    "seed": str(DEFAULT_SEED), "x_min": -100000, "x_max": 100000,
+    "y_min": -64, "y_max": 320, "z_min": -100000, "z_max": 100000,
+    "threads": max(1, min(8, os.cpu_count() or 4)),
+    "spawn_range": 10000
+}
+
+SYSTEM_PROMPT = r"""
+You are a visual evidence extractor for Minecraft Java screenshots. Return ONE JSON object only.
+Do not invent world coordinates, seed coordinates, block positions, rotations, or cloud pixels.
+Separate direct visual evidence from uncertain interpretation.
+
+Required keys:
+{
+ "scene_summary": string,
+ "perspective": "top_down"|"oblique"|"first_person"|"unknown",
+ "visible_blocks": [{"block":string,"confidence":number}],
+ "texture_observations": [
+  {"x":integer,"y":integer,"z":integer,"variant":integer,"face":"top"|"side"|"netherrack-up"|"netherrack-north"|"netherrack-south"|"netherrack-east"|"netherrack-west",
+   "block":string,"confidence":number,"evidence":string}
+ ],
+ "offset_observations": [
+  {"x":integer,"y":integer,"z":integer,"offx":integer,"offy":integer,"offz":integer,
+   "confidence":number,"block":string,"evidence":string}
+ ],
+ "cloud_pattern": {"rows":[string],"confidence":number,"view":"top"|"bottom"} or null,
+ "landmarks":[string],
+ "limitations":[string]
+}
+
+CRITICAL coordinate rules:
+- texture_observations x/y/z are integer RELATIVE BLOCK OFFSETS from one clearly identifiable origin block in the visible sample, not world coordinates and not pixels.
+- Only emit an observation if the block grid and its adjacency are clearly visible and the block's texture rotation variant is visually distinguishable. variant must be integer 0,1,2,3.
+- Use face "top" for a top face; "side" for an ordinary side face; use netherrack face labels only for netherrack.
+- Do not infer rotations from block identity, biome, typical patterns, or visual guesswork. Omit uncertain observations.
+- offset_observations are CoordsFinder random-offset constraints. Only emit exact integer offsets when directly identifiable; otherwise return [].
+- cloud_pattern is a rectangular matrix of characters 1, 0, ? where 1 means cloud, 0 means clear sky, ? means occluded/uncertain. Emit it ONLY when cloud geometry is clearly sampled in a near top-down map-like view with enough cells to define a grid. Ordinary perspective sky clouds are NOT a valid top-down cloud pattern: return null.
+- Every confidence is 0..1. Empty arrays/null are preferable to guesses.
+"""
+
+def load_config():
+    try:
+        saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.exists() else {}
+        return {**DEFAULTS, **saved}
+    except Exception:
+        return DEFAULTS.copy()
+
+def parse_json_response(text):
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I)
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("Vision provider did not return a JSON object.")
+    return json.loads(text[start:end+1])
+
+def validate_observation(o, offsets=False):
+    if not isinstance(o, dict):
+        return False
+    keys = ("x","y","z","offx","offy","offz") if offsets else ("x","y","z","variant")
+    try:
+        for k in keys:
+            v = o[k]
+            if isinstance(v, bool) or int(v) != v:
+                return False
+            if abs(int(v)) > 4096:
+                return False
+        c = float(o.get("confidence", 0))
+        if not 0 <= c <= 1:
+            return False
+        if not offsets and (int(o["variant"]) not in range(4) or o.get("face") not in
+             ("top","side","netherrack-up","netherrack-north","netherrack-south","netherrack-east","netherrack-west")):
+            return False
+        return True
+    except (KeyError, TypeError, ValueError):
+        return False
+
+def call_groq(image_bytes, cfg):
+    key = cfg["groq_api_key"].strip()
+    if not key:
+        raise RuntimeError("Groq API key is empty.")
+    mime = "image/png"
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    payload = {
+        "model": cfg["groq_model"].strip(),
+        "temperature": 0.1, "max_completion_tokens": 3000,
+        "response_format": {"type":"json_object"},
+        "messages":[{"role":"user","content":[
+            {"type":"text","text": SYSTEM_PROMPT + "\nAnalyse this screenshot. World seed is " + str(cfg["seed"]) + ". Return only the requested JSON."},
+            {"type":"image_url","image_url":{"url":f"data:{mime};base64,{b64}"}}
+        ]}]
+    }
+    r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization":"Bearer "+key}, json=payload, timeout=180)
+    r.raise_for_status()
+    return parse_json_response(r.json()["choices"][0]["message"]["content"])
+
+def call_gemini(image_bytes, cfg):
+    key = cfg["gemini_api_key"].strip()
+    if not key:
+        raise RuntimeError("Gemini API key is empty.")
+    mime = "image/png"
+    url = "https://generativelanguage.googleapis.com/v1beta/models/" + cfg["gemini_model"].strip() + ":generateContent"
+    payload = {"contents":[{"parts":[
+        {"text": SYSTEM_PROMPT + "\nAnalyse this screenshot. World seed is " + str(cfg["seed"]) + ". Return only the requested JSON."},
+        {"inline_data":{"mime_type":mime,"data":base64.b64encode(image_bytes).decode("ascii")}}
+    ]}],"generationConfig":{"temperature":0.1,"responseMimeType":"application/json"}}
+    r = requests.post(url, params={"key":key}, json=payload, timeout=180)
+    r.raise_for_status()
+    parts = r.json()["candidates"][0]["content"]["parts"]
+    return parse_json_response("".join(p.get("text","") for p in parts))
+
+def fuse_observations(results, enabled_names):
+    # With both providers active, only exact matching observations are admitted.
+    good = {}
+    if len(enabled_names) == 2:
+        a, b = results[enabled_names[0]], results[enabled_names[1]]
+        def index(doc, is_offset=False):
+            rows = doc.get("offset_observations" if is_offset else "texture_observations", [])
+            out = {}
+            for o in rows if isinstance(rows,list) else []:
+                if validate_observation(o,is_offset):
+                    key = tuple(int(o[k]) for k in (("x","y","z","offx","offy","offz") if is_offset else ("x","y","z","variant"))) + (() if is_offset else (o["face"],))
+                    out[key] = o
+            return out
+        for category, is_offset in (("texture_observations",False),("offset_observations",True)):
+            ia, ib = index(a,is_offset), index(b,is_offset)
+            rows=[]
+            for k in sorted(set(ia).intersection(ib)):
+                oa, ob = ia[k], ib[k]
+                conf=min(float(oa.get("confidence",0)),float(ob.get("confidence",0)))
+                if conf >= 0.60:
+                    merged=dict(oa); merged["confidence"]=conf
+                    merged["provider_agreement"]=True
+                    rows.append(merged)
+            good[category]=rows
+        pa=a.get("cloud_pattern"); pb=b.get("cloud_pattern")
+        try:
+            agreed_cloud = (isinstance(pa,dict) and isinstance(pb,dict)
+                and valid_cloud_pattern(pa) and valid_cloud_pattern(pb)
+                and pa.get("rows")==pb.get("rows")
+                and min(float(pa.get("confidence",0)),float(pb.get("confidence",0)))>=0.65)
+        except (TypeError,ValueError):
+            agreed_cloud = False
+        good["cloud_pattern"] = pa if agreed_cloud else None
+    else:
+        doc=results[enabled_names[0]]
+        good["texture_observations"]=[dict(o,provider_agreement=False) for o in doc.get("texture_observations",[])
+            if validate_observation(o) and float(o.get("confidence",0))>=0.82]
+        good["offset_observations"]=[dict(o,provider_agreement=False) for o in doc.get("offset_observations",[])
+            if validate_observation(o,True) and float(o.get("confidence",0))>=0.82]
+        cp=doc.get("cloud_pattern")
+        good["cloud_pattern"]=cp if valid_cloud_pattern(cp) and float(cp.get("confidence",0))>=0.82 else None
+    return good
+
+def valid_cloud_pattern(cp):
+    if not isinstance(cp,dict) or not isinstance(cp.get("rows"),list) or len(cp["rows"])<2:
+        return False
+    rows=cp["rows"]
+    return (all(isinstance(r,str) and len(r)>0 and set(r)<=set("10?") for r in rows)
+            and len({len(r) for r in rows})==1 and len(rows[0])>=2
+            and 0<=float(cp.get("confidence",0))<=1)
+
+def make_coords_config(fused,cfg):
+    textures=fused["texture_observations"]
+    offsets=fused["offset_observations"]
+    if not textures and not offsets:
+        raise RuntimeError("No validated CoordsFinder observations. The providers did not agree or the screenshot does not show enough clear texture evidence.")
+    lines=[
+        "# Generated by NEXUS from validated vision observations",
+        "algorithm = Vanilla-3",
+        "scanOrder = spiral",
+        "directions = [0, 90, 180, 270]",
+        f"xRange = ({int(cfg['x_min'])}, {int(cfg['x_max'])})",
+        f"yRange = ({int(cfg['y_min'])}, {int(cfg['y_max'])})",
+        f"zRange = ({int(cfg['z_min'])}, {int(cfg['z_max'])})",
+        "errorTolerance = 0",
+        "cpuTileSize = (1024, 1024)",
+        "gpuTileSize = (2048, 2048)",
+        "verbose = false",
+        "",
+        "[filter]"
+    ]
+    for o in textures:
+        face=o["face"]
+        suffix = "" if face=="top" else (" side" if face=="side" else " "+face)
+        lines.append(f"{int(o['x'])} {int(o['y'])} {int(o['z'])} | {int(o['variant'])}{suffix}")
+    if offsets:
+        lines += ["", "[offsets]"]
+        for o in offsets:
+            lines.append(f"{int(o['x'])} {int(o['y'])} {int(o['z'])} | {int(o['offx'])} {int(o['offy'])} {int(o['offz'])}")
+    return "\n".join(lines)+"\n"
+
+def run_coordsfinder(config_text, threads):
+    exe=ENGINES/"CoordsFinder"/"bin"/"coordsfinder.exe"
+    if not exe.is_file():
+        raise RuntimeError("CoordsFinder executable is missing from engines/CoordsFinder/bin.")
+    work=ROOT/"projects"
+    work.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="nexus_cf_",dir=str(work)) as td:
+        td=Path(td); conf=td/"vision_generated.conf"; out=td/"matches.txt"
+        conf.write_text(config_text,encoding="utf-8")
+        val=subprocess.run([str(exe),"--backend","cpu","--validate",str(conf)],
+            cwd=str(exe.parent),capture_output=True,text=True,timeout=120)
+        if val.returncode:
+            raise RuntimeError("CoordsFinder rejected generated config:\n"+val.stdout+"\n"+val.stderr)
+        run=subprocess.run([str(exe),"--backend","cpu","--threads",str(threads),
+            "--output",str(out),str(conf)],cwd=str(exe.parent),
+            capture_output=True,text=True,timeout=24*60*60)
+        if run.returncode not in (0,130):
+            raise RuntimeError("CoordsFinder scan failed:\n"+run.stdout[-5000:]+"\n"+run.stderr[-5000:])
+        raw=run.stdout
+        matches=[]
+        for m in re.finditer(r"Found with (\d+) mismatch\(es\)! \((-?\d+),\s*(-?\d+|\?),\s*(-?\d+)\), direction (\d+)",raw):
+            matches.append({"mismatches":int(m.group(1)),"x":int(m.group(2)),
+                "y":None if m.group(3)=="?" else int(m.group(3)),
+                "z":int(m.group(4)),"direction":int(m.group(5))})
+        # de-duplicate summary lines
+        unique={}
+        for m in matches:
+            unique[(m["x"],m["y"],m["z"],m["direction"])]=m
+        return {"validation":val.stdout.strip(),"stdout":run.stdout[-16000:],
+            "stderr":run.stderr[-8000:],"matches":list(unique.values()),
+            "returncode":run.returncode}
+
+def run_cloudfinder(pattern_obj, spawn_range):
+    if not valid_cloud_pattern(pattern_obj):
+        return {"status":"Skipped: no reliable top-down cloud matrix was extracted."}
+    cfpath=ENGINES/"CloudFinder"/"cf.py"
+    cloudimage=ENGINES/"CloudFinder"/"clouds.png"
+    if not cfpath.is_file() or not cloudimage.is_file():
+        return {"status":"Skipped: CloudFinder source or cloud texture is missing."}
+    spec=importlib.util.spec_from_file_location("nexus_cloudfinder",cfpath)
+    mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    matrix=[list(row) for row in pattern_obj["rows"]]
+    if pattern_obj.get("view")=="bottom":
+        matrix=mod.mirror_matrix(matrix)
+    patterns,matches=mod.find_cloud_pattern(str(cloudimage),matrix)
+    rows=[]
+    for orientation, found in enumerate(matches):
+        for px,py in found[:200]:
+            rows.append({"orientation":mod.direction_map[orientation],"pixel_x":px,
+                "pixel_y":py,"valid_z":mod.get_valid_coords(int(spawn_range),py,False)})
+    return {"status":"Executed","pattern":pattern_obj["rows"],
+        "confidence":pattern_obj["confidence"],"matches_found":sum(map(len,matches)),
+        "matches":rows[:500],
+        "note":"CloudFinder matches the extracted matrix against its bundled cloud alpha map. Cloud results are independent evidence; they are not automatically merged into CoordsFinder X/Z candidates."}
+
+def run_seedmapper(matches, seed):
+    adapter=ENGINES/"SeedMapper"/"seedmapper_engine.py"
+    if not adapter.is_file():
+        return {"status":"Unavailable: SeedMapper adapter missing.","results":[]}
+    spec=importlib.util.spec_from_file_location("nexus_seedmapper",adapter)
+    mod=importlib.util.module_from_spec(spec); sys.modules[spec.name]=mod
+    try:
+        spec.loader.exec_module(mod)
+        output=[]
+        with mod.SeedMapperEngine(seed=int(seed)) as engine:
+            for m in matches[:300]:
+                y=m["y"] if m["y"] is not None else 64
+                row={**m}
+                try:
+                    row["biome_result"]=engine.biome_at(m["x"],y,m["z"])
+                except Exception as e:
+                    row["biome_error"]=str(e)
+                # Cubiomes' modern village spacing is 34 chunks. Search the
+                # candidate's surrounding 3x3 regions and test biome viability.
+                # Structure type 5 is Village in the bundled enum.
+                rx=(m["x"]//16)//34
+                rz=(m["z"]//16)//34
+                village_attempts=[]
+                seen=set()
+                for dx in (-1,0,1):
+                    for dz in (-1,0,1):
+                        attempt=engine.structure_attempt(5,rx+dx,rz+dz)
+                        if attempt and (attempt["x"],attempt["z"]) not in seen:
+                            seen.add((attempt["x"],attempt["z"]))
+                            attempt["biome_viable"]=engine.structure_biome_viable(
+                                5,attempt["x"],attempt["z"])
+                            village_attempts.append(attempt)
+                row["nearby_village_attempts"]=village_attempts
+                output.append(row)
+            version=engine.backend_version
+        return {"status":"Executed","backend_version":version,"results":output,
+            "note":"Biome samples and nearby village generation attempts/biome viability. Viability is not a guarantee of final terrain placement; no exact block-state terrain matching is exposed."}
+    except Exception as e:
+        return {"status":"Unavailable: "+str(e),"results":[]}
+
+class AnalysisWorker(QThread):
+    progress=Signal(str)
+    completed=Signal(dict)
+    failed=Signal(str)
+    def __init__(self,image_bytes,cfg,providers):
+        super().__init__(); self.image_bytes=image_bytes; self.cfg=cfg; self.providers=providers
+    def run(self):
+        try:
+            results={}; errors={}
+            self.progress.emit("Running selected vision providers in parallel…")
+            with ThreadPoolExecutor(max_workers=len(self.providers)) as pool:
+                futures={}
+                for name in self.providers:
+                    fn=call_gemini if name=="Gemini" else call_groq
+                    futures[pool.submit(fn,self.image_bytes,self.cfg)]=name
+                for future in as_completed(futures):
+                    name=futures[future]
+                    try: results[name]=future.result()
+                    except Exception as e: errors[name]=str(e)
+            if not results:
+                raise RuntimeError("All vision providers failed:\n"+json.dumps(errors,indent=2))
+            active=[n for n in self.providers if n in results]
+            fused=fuse_observations(results,active)
+            config_text=None; cf_result={"status":"Not run"}
+            if fused["texture_observations"] or fused["offset_observations"]:
+                self.progress.emit("Validating AI observations and CoordsFinder configuration…")
+                config_text=make_coords_config(fused,self.cfg)
+                self.progress.emit("Running CoordsFinder CPU search…")
+                cf_result=run_coordsfinder(config_text,int(self.cfg["threads"]))
+            else:
+                cf_result={"status":"Not run: no validated block observations."}
+            self.progress.emit("Checking extracted cloud pattern…")
+            cloud=run_cloudfinder(fused.get("cloud_pattern"),int(self.cfg["spawn_range"]))
+            self.progress.emit("Checking CoordsFinder candidates with SeedMapper…")
+            seed_result=run_seedmapper(cf_result.get("matches",[]),int(self.cfg["seed"]))
+            report={"providers":results,"provider_errors":errors,"fused":fused,
+                "coordsfinder_config":config_text,"coordsfinder":cf_result,
+                "cloudfinder":cloud,"seedmapper":seed_result}
+            (ROOT/"last_evidence.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
+            self.completed.emit(report)
+        except Exception as e:
+            self.failed.emit(str(e)+"\n\n"+traceback.format_exc())
+
+class Nexus(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("NEXUS Coordinate Finder — Dual Vision Engine")
+        self.resize(1200,900)
+        self.cfg=load_config(); self.image_bytes=None; self.worker=None
+        central=QWidget(); root=QVBoxLayout(central)
+        title=QLabel("NEXUS  /  COORDINATE FINDER")
+        title.setStyleSheet("font-size:24px;font-weight:700;padding:8px")
+        title.setAlignment(Qt.AlignCenter); root.addWidget(title)
+        root.addWidget(QLabel(f"Minecraft Java 26.4 target  •  Seed: {self.cfg['seed']}"))
+        split=QSplitter(Qt.Horizontal)
+        left=QWidget(); ll=QVBoxLayout(left)
+        providers=QGroupBox("Vision providers"); pf=QFormLayout(providers)
+        self.gemini_key=QLineEdit(self.cfg["gemini_api_key"]); self.gemini_key.setEchoMode(QLineEdit.Password)
+        self.groq_key=QLineEdit(self.cfg["groq_api_key"]); self.groq_key.setEchoMode(QLineEdit.Password)
+        self.gemini_model=QLineEdit(self.cfg["gemini_model"]); self.groq_model=QLineEdit(self.cfg["groq_model"])
+        pf.addRow("Gemini API key",self.gemini_key); pf.addRow("Gemini model",self.gemini_model)
+        pf.addRow("Groq API key",self.groq_key); pf.addRow("Groq model",self.groq_model)
+        ll.addWidget(providers)
+        self.provider_mode=QComboBox(); self.provider_mode.addItems(["Both (recommended)","Gemini only","Groq only"])
+        ll.addWidget(QLabel("Active vision providers")); ll.addWidget(self.provider_mode)
+        search=QGroupBox("Search bounds — end coordinates are exclusive"); grid=QGridLayout(search)
+        self.bounds={}
+        for i,(key,label) in enumerate([("x_min","X minimum"),("x_max","X maximum"),
+            ("y_min","Y minimum"),("y_max","Y maximum"),("z_min","Z minimum"),("z_max","Z maximum")]):
+            grid.addWidget(QLabel(label),i//2,(i%2)*2)
+            edit=QLineEdit(str(self.cfg[key])); edit.setMaximumWidth(110)
+            grid.addWidget(edit,i//2,(i%2)*2+1); self.bounds[key]=edit
+        grid.addWidget(QLabel("CPU threads"),3,0)
+        self.threads=QSpinBox(); self.threads.setRange(1,256); self.threads.setValue(int(self.cfg["threads"])); grid.addWidget(self.threads,3,1)
+        grid.addWidget(QLabel("Cloud spawn range"),3,2)
+        self.spawn=QSpinBox(); self.spawn.setRange(256,30000000); self.spawn.setValue(int(self.cfg["spawn_range"])); grid.addWidget(self.spawn,3,3)
+        ll.addWidget(search)
+        self.seed=QLineEdit(str(self.cfg["seed"])); ll.addWidget(QLabel("World seed")); ll.addWidget(self.seed)
+        save=QPushButton("Save settings"); save.clicked.connect(self.save_settings); ll.addWidget(save)
+        self.upload_btn=QPushButton("Upload screenshot"); self.upload_btn.clicked.connect(self.upload); ll.addWidget(self.upload_btn)
+        self.paste_btn=QPushButton("Paste screenshot"); self.paste_btn.clicked.connect(self.paste); ll.addWidget(self.paste_btn)
+        self.preview=QLabel("Upload or paste a Minecraft screenshot")
+        self.preview.setAlignment(Qt.AlignCenter); self.preview.setMinimumSize(400,260)
+        self.preview.setStyleSheet("border:1px solid #777;border-radius:8px")
+        ll.addWidget(self.preview,1)
+        self.run_btn=QPushButton("ANALYSE + FIND COORDINATES"); self.run_btn.setMinimumHeight(48)
+        self.run_btn.clicked.connect(self.start_analysis); ll.addWidget(self.run_btn)
+        split.addWidget(left)
+        right=QWidget(); rr=QVBoxLayout(right)
+        self.status=QLabel("Ready — no screenshot analysed yet."); rr.addWidget(self.status)
+        self.progress=QProgressBar(); self.progress.setRange(0,0); self.progress.hide(); rr.addWidget(self.progress)
+        self.output=QTextEdit(); self.output.setReadOnly(True); rr.addWidget(self.output,1)
+        split.addWidget(right); split.setSizes([480,720]); root.addWidget(split,1)
+        self.setCentralWidget(central)
+        self.setStyleSheet("QMainWindow{background:#171a21;color:#e8eaf0} QWidget{color:#e8eaf0} QGroupBox{border:1px solid #4b5563;border-radius:8px;margin-top:8px;padding:8px} QLineEdit,QTextEdit,QPlainTextEdit,QComboBox,QSpinBox{background:#242a35;border:1px solid #596273;border-radius:5px;padding:6px} QPushButton{background:#315b9a;border:0;border-radius:6px;padding:9px;font-weight:600} QPushButton:hover{background:#4275bd}")
+        self._refresh_engine_status()
+
+    def _refresh_engine_status(self):
+        checks=[]
+        for name,path in [("CoordsFinder",ENGINES/"CoordsFinder/bin/coordsfinder.exe"),
+            ("CloudFinder",ENGINES/"CloudFinder/cf.py"),("SeedMapper",ENGINES/"SeedMapper/native/build/nexus_seedmapper.dll")]:
+            checks.append(f"{name}: {'files present' if path.exists() else 'MISSING'}")
+        self.status.setText("Engine files  •  "+"  |  ".join(checks))
+
+    def save_settings(self):
+        try:
+            cfg=self.collect_config()
+            CONFIG_PATH.write_text(json.dumps(cfg,indent=2),encoding="utf-8")
+            QMessageBox.information(self,"NEXUS","Settings saved. API keys are stored locally in nexus_config.json.")
+        except Exception as e: QMessageBox.warning(self,"Settings",str(e))
+
+    def collect_config(self):
+        cfg={**self.cfg,"gemini_api_key":self.gemini_key.text().strip(),
+            "groq_api_key":self.groq_key.text().strip(),"gemini_model":self.gemini_model.text().strip(),
+            "groq_model":self.groq_model.text().strip(),"seed":self.seed.text().strip(),
+            "threads":self.threads.value(),"spawn_range":self.spawn.value()}
+        int(cfg["seed"])
+        for k,w in self.bounds.items(): cfg[k]=int(w.text().strip())
+        if cfg["x_min"]>=cfg["x_max"] or cfg["y_min"]>=cfg["y_max"] or cfg["z_min"]>=cfg["z_max"]:
+            raise ValueError("Each minimum search bound must be less than its maximum.")
+        return cfg
+
+    def set_image(self,data):
+        try:
+            img=Image.open(data).convert("RGB")
+            from io import BytesIO
+            out=BytesIO(); img.save(out,format="PNG")
+            self.image_bytes=out.getvalue()
+            pix=QPixmap(); pix.loadFromData(self.image_bytes)
+            self.preview.setPixmap(pix.scaled(480,320,Qt.KeepAspectRatio,Qt.SmoothTransformation))
+            self.output.setText(f"Screenshot loaded: {img.width} × {img.height} pixels.")
+        except Exception as e: QMessageBox.warning(self,"Image error",str(e))
+
+    def upload(self):
+        path,_=QFileDialog.getOpenFileName(self,"Minecraft screenshot","","Images (*.png *.jpg *.jpeg *.webp)")
+        if path:
+            from io import BytesIO
+            self.set_image(BytesIO(Path(path).read_bytes()))
+
+    def paste(self):
+        image=QApplication.clipboard().image()
+        if image.isNull():
+            QMessageBox.warning(self,"Clipboard","Clipboard does not contain an image."); return
+        from io import BytesIO
+        data=BytesIO(); image.save(data,"PNG"); data.seek(0); self.set_image(data)
+
+    def start_analysis(self):
+        if not self.image_bytes:
+            QMessageBox.warning(self,"NEXUS","Upload or paste a screenshot first."); return
+        try: cfg=self.collect_config()
+        except Exception as e: QMessageBox.warning(self,"Settings",str(e)); return
+        mode=self.provider_mode.currentText()
+        providers=["Gemini","Groq"] if mode.startswith("Both") else (["Gemini"] if mode.startswith("Gemini") else ["Groq"])
+        for p in providers:
+            if not cfg[p.lower()+"_api_key"]:
+                QMessageBox.warning(self,"API key",f"Enter the {p} API key or select a provider with a configured key."); return
+        self.run_btn.setEnabled(False); self.progress.show(); self.status.setText("Starting analysis…")
+        self.worker=AnalysisWorker(self.image_bytes,cfg,providers)
+        self.worker.progress.connect(self.status.setText)
+        self.worker.completed.connect(self.finished)
+        self.worker.failed.connect(self.failed)
+        self.worker.start()
+
+    def finished(self,report):
+        self.run_btn.setEnabled(True); self.progress.hide()
+        fused=report["fused"]; cf=report["coordsfinder"]; cloud=report["cloudfinder"]; sm=report["seedmapper"]
+        lines=["NEXUS EVIDENCE REPORT","="*60,
+            f"Vision providers succeeded: {', '.join(report['providers'])}",
+            f"Provider errors: {json.dumps(report['provider_errors'])}",
+            f"Validated texture observations: {len(fused['texture_observations'])}",
+            f"Validated random-offset observations: {len(fused['offset_observations'])}",
+            f"CoordsFinder: {cf.get('status','Executed')}",
+            f"CoordsFinder candidates: {len(cf.get('matches',[]))}",
+            f"CloudFinder: {cloud.get('status')}",
+            f"SeedMapper: {sm.get('status')}",
+            "", "CANDIDATE COORDINATES"]
+        for m in cf.get("matches",[])[:300]:
+            bio=m.get("biome_result",{})
+            lines.append(f"X={m['x']} Y={m['y'] if m['y'] is not None else '?'} Z={m['z']} | mismatches={m['mismatches']} | direction={m['direction']} | biome={bio.get('biome',m.get('biome_error','not checked'))}")
+            for village in m.get("nearby_village_attempts",[]):
+                lines.append(f"    Village attempt X={village['x']} Z={village['z']} | biome viable={village['biome_viable']}")
+        if not cf.get("matches"): lines.append("No coordinate candidates were returned.")
+        lines += ["","CLOUDFINDER DETAILS",json.dumps(cloud,indent=2)[:12000],
+            "","SEEDMAPPER DETAILS",json.dumps(sm,indent=2)[:12000],
+            "","FULL REPORT: last_evidence.json"]
+        self.output.setPlainText("\n".join(lines))
+        self.status.setText("Analysis complete. Review evidence and limitations in the report.")
+        self.cfg=self.collect_config()
+        self.cfg["gemini_api_key"]=self.gemini_key.text().strip()
+        self.cfg["groq_api_key"]=self.groq_key.text().strip()
+        CONFIG_PATH.write_text(json.dumps(self.cfg,indent=2),encoding="utf-8")
+
+    def failed(self,message):
+        self.run_btn.setEnabled(True); self.progress.hide()
+        self.status.setText("Analysis failed.")
+        self.output.setPlainText(message)
+
+if __name__=="__main__":
+    app=QApplication(sys.argv)
+    window=Nexus(); window.show()
+    sys.exit(app.exec())

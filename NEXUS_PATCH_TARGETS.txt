@@ -1,0 +1,589 @@
+﻿
+========== CONFIGURATION AND OBSERVATION VALIDATION ==========
+179: def load_config():
+180:     try:
+181:         saved = (
+182:             json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+183:             if CONFIG_PATH.exists() else {}
+184:         )
+185:         return {**DEFAULTS, **saved}
+186:     except Exception:
+187:         return DEFAULTS.copy()
+188: 
+189: 
+190: def parse_json_response(text):
+191:     text = text.strip()
+192:     text = re.sub(
+193:         r"^```(?:json)?\s*|\s*```$",
+194:         "",
+195:         text,
+196:         flags=re.I
+197:     )
+198:     start = text.find("{")
+199:     end = text.rfind("}")
+200: 
+201:     if start < 0 or end <= start:
+202:         raise ValueError("Vision provider did not return JSON.")
+203: 
+204:     return json.loads(text[start:end + 1])
+205: 
+206: 
+207: def validate_observation(o, offsets=False):
+208:     if not isinstance(o, dict):
+209:         return False
+210: 
+211:     keys = (
+212:         ("x", "y", "z", "offx", "offy", "offz")
+213:         if offsets else ("x", "y", "z", "variant")
+214:     )
+215: 
+216:     try:
+217:         for key in keys:
+218:             value = o[key]
+219: 
+220:             if isinstance(value, bool):
+221:                 return False
+222: 
+223:             if int(value) != value:
+224:                 return False
+225: 
+226:             if abs(int(value)) > 4096:
+227:                 return False
+228: 
+229:         confidence = float(o.get("confidence", 0))
+230: 
+231:         if not 0 <= confidence <= 1:
+232:             return False
+233: 
+234:         if not offsets:
+235:             if int(o["variant"]) not in range(4):
+236:                 return False
+237: 
+238:             if o.get("face") not in (
+239:                 "top", "side",
+240:                 "netherrack-up",
+241:                 "netherrack-north",
+242:                 "netherrack-south",
+243:                 "netherrack-east",
+244:                 "netherrack-west"
+245:             ):
+246:                 return False
+247: 
+248:         return True
+249: 
+250:     except (KeyError, TypeError, ValueError):
+251:         return False
+252: 
+253: 
+254: def valid_cloud_pattern(cp):
+255:     if not isinstance(cp, dict):
+256:         return False
+257: 
+258:     rows = cp.get("rows")
+259: 
+260:     if not isinstance(rows, list) or len(rows) < 2:
+261:         return False
+262: 
+263:     if not all(
+264:         isinstance(r, str)
+265:         and len(r) > 0
+266:         and set(r) <= set("10?")
+267:         for r in rows
+268:     ):
+269:         return False
+270: 
+271:     if len({len(r) for r in rows}) != 1:
+272:         return False
+273: 
+274:     try:
+275:         return (
+276:             len(rows[0]) >= 2
+277:             and 0 <= float(cp.get("confidence", 0)) <= 1
+278:         )
+279:     except (ValueError, TypeError):
+280:         return False
+281: 
+282: 
+
+========== COORDSFINDER CONFIGURATION ==========
+493: def make_coords_config(fused, cfg):
+494:     textures = fused["texture_observations"]
+495:     offsets = fused["offset_observations"]
+496: 
+497:     if not textures and not offsets:
+498:         raise RuntimeError(
+499:             "No validated CoordsFinder observations."
+500:         )
+501: 
+502:     lines = [
+503:         "algorithm = Vanilla-3",
+504:         "scanOrder = spiral",
+505:         "directions = [0, 90, 180, 270]",
+506:         f"xRange = ({cfg['x_min']}, {cfg['x_max']})",
+507:         f"yRange = ({cfg['y_min']}, {cfg['y_max']})",
+508:         f"zRange = ({cfg['z_min']}, {cfg['z_max']})",
+509:         "errorTolerance = 0",
+510:         "cpuTileSize = (1024, 1024)",
+511:         "gpuTileSize = (2048, 2048)",
+512:         "verbose = false",
+513:         "",
+514:         "[filter]"
+515:     ]
+516: 
+517:     for o in textures:
+518:         face = o["face"]
+519: 
+520:         suffix = (
+521:             "" if face == "top"
+522:             else " side" if face == "side"
+523:             else " " + face
+524:         )
+525: 
+526:         lines.append(
+527:             f"{o['x']} {o['y']} {o['z']} | "
+528:             f"{o['variant']}{suffix}"
+529:         )
+530: 
+531:     if offsets:
+532:         lines.append("")
+533:         lines.append("[offsets]")
+534: 
+535:         for o in offsets:
+536:             lines.append(
+537:                 f"{o['x']} {o['y']} {o['z']} | "
+538:                 f"{o['offx']} {o['offy']} {o['offz']}"
+539:             )
+540: 
+541:     return "\n".join(lines) + "\n"
+542: 
+543: 
+544: def run_coordsfinder(config_text, threads):
+545:     exe = ENGINES / "CoordsFinder" / "bin" / "coordsfinder.exe"
+
+========== CLOUDFINDER AND SEEDMAPPER ==========
+638: def run_cloudfinder(pattern_obj, spawn_range):
+639:     if not valid_cloud_pattern(pattern_obj):
+640:         return {
+641:             "status": "Skipped: no reliable cloud matrix."
+642:         }
+643: 
+644:     cfpath = ENGINES / "CloudFinder" / "cf.py"
+645:     cloudimage = ENGINES / "CloudFinder" / "clouds.png"
+646: 
+647:     if not cfpath.is_file() or not cloudimage.is_file():
+648:         return {"status": "CloudFinder files missing."}
+649: 
+650:     spec = importlib.util.spec_from_file_location(
+651:         "nexus_cloudfinder", cfpath
+652:     )
+653: 
+654:     mod = importlib.util.module_from_spec(spec)
+655:     spec.loader.exec_module(mod)
+656: 
+657:     matrix = [list(row) for row in pattern_obj["rows"]]
+658: 
+659:     if pattern_obj.get("view") == "bottom":
+660:         matrix = mod.mirror_matrix(matrix)
+661: 
+662:     patterns, matches = mod.find_cloud_pattern(
+663:         str(cloudimage), matrix
+664:     )
+665: 
+666:     rows = []
+667: 
+668:     for orientation, found in enumerate(matches):
+669:         for px, py in found[:200]:
+670:             rows.append({
+671:                 "orientation": mod.direction_map[orientation],
+672:                 "pixel_x": px,
+673:                 "pixel_y": py,
+674:                 "valid_z": mod.get_valid_coords(
+675:                     int(spawn_range), py, False
+676:                 )
+677:             })
+678: 
+679:     return {
+680:         "status": "Executed",
+681:         "pattern": pattern_obj["rows"],
+682:         "matches_found": sum(map(len, matches)),
+683:         "matches": rows[:500],
+684:         "note": "Cloud results are independent evidence, not "
+685:                 "automatically merged into CoordsFinder candidates."
+686:     }
+687: 
+688: 
+689: def run_seedmapper(matches, seed):
+690:     adapter = ENGINES / "SeedMapper" / "seedmapper_engine.py"
+691: 
+692:     if not adapter.is_file():
+693:         return {
+694:             "status": "SeedMapper adapter missing.",
+695:             "results": []
+696:         }
+697: 
+698:     spec = importlib.util.spec_from_file_location(
+699:         "nexus_seedmapper", adapter
+700:     )
+701: 
+702:     mod = importlib.util.module_from_spec(spec)
+703:     sys.modules[spec.name] = mod
+704: 
+705:     try:
+706:         spec.loader.exec_module(mod)
+707: 
+708:         output = []
+709: 
+710:         with mod.SeedMapperEngine(seed=int(seed)) as engine:
+711:             for match in matches[:300]:
+712:                 y = match["y"] if match["y"] is not None else 64
+713: 
+714:                 row = dict(match)
+715: 
+716:                 try:
+717:                     row["biome_result"] = engine.biome_at(
+718:                         match["x"], y, match["z"]
+719:                     )
+720:                 except Exception as error:
+721:                     row["biome_error"] = str(error)
+722: 
+723:                 rx = (match["x"] // 16) // 34
+724:                 rz = (match["z"] // 16) // 34
+725: 
+726:                 attempts = []
+727: 
+728:                 for dx in (-1, 0, 1):
+729:                     for dz in (-1, 0, 1):
+730:                         attempt = engine.structure_attempt(
+731:                             5, rx + dx, rz + dz
+732:                         )
+733: 
+734:                         if attempt:
+735:                             attempt["biome_viable"] = (
+736:                                 engine.structure_biome_viable(
+737:                                     5,
+738:                                     attempt["x"],
+739:                                     attempt["z"]
+740:                                 )
+741:                             )
+742:                             attempts.append(attempt)
+743: 
+744:                 row["nearby_village_attempts"] = attempts
+745:                 output.append(row)
+746: 
+747:             version = engine.backend_version
+748: 
+749:         return {
+750:             "status": "Executed",
+751:             "backend_version": version,
+752:             "results": output
+753:         }
+754: 
+755:     except Exception as error:
+756:         return {
+757:             "status": "Unavailable: " + str(error),
+758:             "results": []
+759:         }
+760: 
+761: 
+762: class AnalysisWorker(QThread):
+763:     progress = Signal(str)
+764:     completed = Signal(dict)
+765:     failed = Signal(str)
+766: 
+767:     def __init__(self, image_bytes, cfg, providers):
+768:         super().__init__()
+769:         self.image_bytes = image_bytes
+770:         self.cfg = cfg
+771:         self.providers = providers
+772: 
+773:     def run(self):
+774:         try:
+775:             results = {}
+
+========== ANALYSIS WORKER ==========
+773:     def run(self):
+774:         try:
+775:             results = {}
+776:             errors = {}
+777: 
+778:             self.progress.emit("Running vision providers...")
+779: 
+780:             with ThreadPoolExecutor(
+781:                 max_workers=len(self.providers)
+782:             ) as pool:
+783: 
+784:                 futures = {}
+785: 
+786:                 for name in self.providers:
+787:                     fn = (
+788:                         call_gemini
+789:                         if name == "Gemini"
+790:                         else call_groq
+791:                     )
+792: 
+793:                     futures[
+794:                         pool.submit(fn, self.image_bytes, self.cfg)
+795:                     ] = name
+796: 
+797:                 for future in as_completed(futures):
+798:                     name = futures[future]
+799: 
+800:                     try:
+801:                         results[name] = future.result()
+802:                     except Exception as error:
+803:                         errors[name] = str(error)
+804: 
+805:             if not results:
+806:                 raise RuntimeError(
+807:                     "All vision providers failed:\n"
+808:                     + json.dumps(errors, indent=2)
+809:                 )
+810: 
+811:             active = [
+812:                 name for name in self.providers
+813:                 if name in results
+814:             ]
+815: 
+816:             fused = fuse_observations(results, active)
+817: 
+818:             cf_result = {"status": "Not run"}
+819:             config_text = None
+820: 
+821:             if (
+822:                 fused["texture_observations"]
+823:                 or fused["offset_observations"]
+824:             ):
+825:                 config_text = make_coords_config(fused, self.cfg)
+826: 
+827:                 self.progress.emit("Running CoordsFinder...")
+828: 
+829:                 cf_result = run_coordsfinder(
+830:                     config_text,
+831:                     int(self.cfg["threads"])
+832:                 )
+833: 
+834:             cloud = run_cloudfinder(
+835:                 fused["cloud_pattern"],
+836:                 int(self.cfg["spawn_range"])
+837:             )
+838: 
+839:             self.progress.emit("Running SeedMapper...")
+840: 
+841:             seed_result = run_seedmapper(
+842:                 cf_result.get("matches", []),
+843:                 int(self.cfg["seed"])
+844:             )
+845: 
+846:             report = {
+847:                 "providers": results,
+848:                 "provider_errors": errors,
+849:                 "fused": fused,
+850:                 "coordsfinder_config": config_text,
+851:                 "coordsfinder": cf_result,
+852:                 "cloudfinder": cloud,
+853:                 "seedmapper": seed_result
+854:             }
+855: 
+856:             (ROOT / "last_evidence.json").write_text(
+857:                 json.dumps(report, indent=2),
+858:                 encoding="utf-8"
+859:             )
+860: 
+861:             self.completed.emit(report)
+862: 
+863:         except Exception as error:
+864:             self.failed.emit(
+865:                 str(error) + "\n\n" + traceback.format_exc()
+866:             )
+867: 
+868: 
+869: class Nexus(QMainWindow):
+870: 
+871:     def __init__(self):
+872:         super().__init__()
+873: 
+874:         self.setWindowTitle("NEXUS / Coordinate Finder")
+875:         self.resize(1400, 900)
+
+========== ENGINE STATUS AND CONFIG COLLECTION ==========
+1144:         self._refresh_engine_status()
+1145: 
+1146:     def _refresh_engine_status(self):
+1147:         checks = []
+1148: 
+1149:         for name, path in [
+1150:             (
+1151:                 "CoordsFinder",
+1152:                 ENGINES / "CoordsFinder/bin/coordsfinder.exe"
+1153:             ),
+1154:             (
+1155:                 "CloudFinder",
+1156:                 ENGINES / "CloudFinder/cf.py"
+1157:             ),
+1158:             (
+1159:                 "SeedMapper",
+1160:                 ENGINES / "SeedMapper/native/build/nexus_seedmapper.dll"
+1161:             )
+1162:         ]:
+1163:             checks.append(
+1164:                 f"{name}: "
+1165:                 + ("files present" if path.exists() else "MISSING")
+1166:             )
+1167: 
+1168:         self.status.setText(" | ".join(checks))
+1169: 
+1170:     def save_settings(self):
+1171:         try:
+1172:             cfg = self.collect_config()
+1173: 
+1174:             CONFIG_PATH.write_text(
+1175:                 json.dumps(cfg, indent=2),
+1176:                 encoding="utf-8"
+1177:             )
+1178: 
+1179:             self.cfg = cfg
+1180: 
+1181:             QMessageBox.information(
+1182:                 self,
+1183:                 "NEXUS",
+1184:                 "Settings saved locally."
+1185:             )
+1186: 
+1187:         except Exception as error:
+1188:             QMessageBox.warning(
+1189:                 self, "Settings", str(error)
+1190:             )
+1191: 
+1192:     def collect_config(self):
+1193:         cfg = {
+1194:             **self.cfg,
+1195:             "gemini_api_key": self.gemini_key.text().strip(),
+1196:             "groq_api_key": self.groq_key.text().strip(),
+1197:             "gemini_model": self.gemini_model.text().strip(),
+1198:             "groq_model": self.groq_model.text().strip(),
+1199:             "seed": self.seed.text().strip(),
+1200:             "threads": self.threads.value(),
+1201:             "spawn_range": self.spawn.value()
+1202:         }
+1203: 
+1204:         int(cfg["seed"])
+1205: 
+1206:         for key, widget in self.bounds.items():
+1207:             cfg[key] = int(widget.text().strip())
+1208: 
+1209:         if (
+1210:             cfg["x_min"] >= cfg["x_max"]
+1211:             or cfg["y_min"] >= cfg["y_max"]
+1212:             or cfg["z_min"] >= cfg["z_max"]
+1213:         ):
+1214:             raise ValueError(
+1215:                 "Each minimum bound must be less than its maximum."
+1216:             )
+1217: 
+1218:         return cfg
+1219: 
+1220:     def _fit_preview(self):
+1221:         if self._preview_pixmap is None:
+1222:             return
+1223: 
+1224:         size = self.preview.contentsRect().size()
+1225: 
+1226:         if size.width() > 0 and size.height() > 0:
+1227:             self.preview.setPixmap(
+1228:                 self._preview_pixmap.scaled(
+1229:                     size,
+1230:                     Qt.KeepAspectRatio,
+1231:                     Qt.SmoothTransformation
+1232:                 )
+1233:             )
+1234: 
+1235:     def resizeEvent(self, event):
+1236:         super().resizeEvent(event)
+1237:         self._fit_preview()
+1238: 
+1239:     def set_image(self, data):
+1240:         try:
+
+========== RESULT DISPLAY ==========
+1345:     def finished(self, report):
+1346:         self.run_btn.setEnabled(True)
+1347:         self.progress.hide()
+1348: 
+1349:         fused = report["fused"]
+1350:         cf = report["coordsfinder"]
+1351:         cloud = report["cloudfinder"]
+1352:         sm = report["seedmapper"]
+1353: 
+1354:         lines = [
+1355:             "NEXUS EVIDENCE REPORT",
+1356:             "=" * 60,
+1357:             "Vision providers: " + ", ".join(report["providers"]),
+1358:             "Provider errors: " + json.dumps(
+1359:                 report["provider_errors"]
+1360:             ),
+1361:             "Validated texture observations: "
+1362:             + str(len(fused["texture_observations"])),
+1363:             "Validated offset observations: "
+1364:             + str(len(fused["offset_observations"])),
+1365:             "CoordsFinder: " + str(cf.get("status")),
+1366:             "CoordsFinder candidates: "
+1367:             + str(len(cf.get("matches", []))),
+1368:             "CloudFinder: " + str(cloud.get("status")),
+1369:             "SeedMapper: " + str(sm.get("status")),
+1370:             "",
+1371:             "CANDIDATE COORDINATES"
+1372:         ]
+1373: 
+1374:         for match in cf.get("matches", [])[:300]:
+1375:             bio = match.get("biome_result", {})
+1376: 
+1377:             lines.append(
+1378:                 f"X={match['x']} "
+1379:                 f"Y={match['y']} "
+1380:                 f"Z={match['z']} "
+1381:                 f"| mismatches={match['mismatches']} "
+1382:                 f"| direction={match['direction']} "
+1383:                 f"| biome={bio.get('biome', 'not checked')}"
+1384:             )
+1385: 
+1386:         if not cf.get("matches"):
+1387:             lines.append("No coordinate candidates returned.")
+1388: 
+1389:         lines += [
+1390:             "",
+1391:             "CLOUDFINDER DETAILS",
+1392:             json.dumps(cloud, indent=2)[:10000],
+1393:             "",
+1394:             "SEEDMAPPER DETAILS",
+1395:             json.dumps(sm, indent=2)[:10000],
+1396:             "",
+1397:             "FULL REPORT: last_evidence.json"
+1398:         ]
+1399: 
+1400:         self.output.setPlainText("\n".join(lines))
+1401:         self.status.setText("Analysis complete.")
+1402: 
+1403:         try:
+1404:             CONFIG_PATH.write_text(
+1405:                 json.dumps(self.collect_config(), indent=2),
+1406:                 encoding="utf-8"
+1407:             )
+1408:         except Exception:
+1409:             pass
+1410: 
+1411:     def failed(self, message):
+1412:         self.run_btn.setEnabled(True)
+1413:         self.progress.hide()
+1414:         self.status.setText("Analysis failed.")
+1415:         self.output.setPlainText(message)
+1416: 
+1417: 
+1418: if __name__ == "__main__":
+1419:     app = QApplication(sys.argv)
+1420: 
+1421:     window = Nexus()
+1422:     window.show()
+1423: 
+1424:     sys.exit(app.exec())
+1425: 
+1426: 

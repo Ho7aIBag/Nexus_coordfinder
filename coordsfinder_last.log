@@ -1,0 +1,5 @@
+Loaded C:\Users\Lenovo\Downloads\NEXUS_COMPLETE_FEATURE_BUILD\source\projects\nexus_cf_7bmfy89c\vision_generated.conf with 3 texture filter(s), 3 texture block constraint(s), 0 offset observation(s), and 4 direction(s).
+Algorithm: Vanilla-3; order: spiral.
+Backend: wgpu/Vulkan (NVIDIA GeForce MX330).
+GPU plan: 286173096 work items; candidates: 36000000000000000.
+Error: a GPU tile produced more than 262144 matches; add more filters

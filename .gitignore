@@ -1,0 +1,10 @@
+﻿.env
+.venv/
+venv/
+node_modules/
+__pycache__/
+.DS_Store
+*.bak
+nexus_config.json
+*.bak
+nexus_config.json

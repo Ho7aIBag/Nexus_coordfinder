@@ -1,0 +1,162 @@
+{
+  "providers": {
+    "Groq": {
+      "image_kind": "minecraft_view",
+      "embedded_view_box": null,
+      "scan_regions": [
+        {
+          "block": "stone",
+          "box": [
+            0.3,
+            0.3,
+            0.6,
+            0.6
+          ],
+          "confidence": 0.9
+        },
+        {
+          "block": "grass_block",
+          "box": [
+            0.0,
+            0.3,
+            0.3,
+            0.6
+          ],
+          "confidence": 0.9
+        },
+        {
+          "block": "water",
+          "box": [
+            0.0,
+            0.4,
+            0.2,
+            0.7
+          ],
+          "confidence": 0.9
+        },
+        {
+          "block": "sand",
+          "box": [
+            0.6,
+            0.4,
+            0.8,
+            0.6
+          ],
+          "confidence": 0.8
+        }
+      ],
+      "screen_grid_aligned": false,
+      "perspective": "oblique",
+      "grid_calibrated": false,
+      "grid_evidence": "Oblique perspective view; block edges are not aligned with the horizontal and vertical image axes.",
+      "blocks": [],
+      "clouds": null,
+      "biomes": [],
+      "scene_summary": "An oblique, high-angle view of a Minecraft landscape featuring a central mountain of stone and deepslate, surrounded by grassy hills, a body of water to the left, and sandy terrain to the right. Numerous black, hexagonal UI markers are overlaid on the scene.",
+      "limitations": [
+        "Grid calibration is not possible due to the oblique perspective.",
+        "UI markers obscure parts of the terrain."
+      ],
+      "structures": []
+    },
+    "Gemini": {
+      "image_kind": "minecraft_view",
+      "embedded_view_box": null,
+      "screen_grid_aligned": false,
+      "perspective": "oblique",
+      "grid_calibrated": false,
+      "grid_evidence": "High aerial view with wide perspective distortion makes precise block-level grid coordinate calibration unreliable across the scene.",
+      "scan_regions": [
+        {
+          "block": "lava",
+          "box": [
+            0.46,
+            0.79,
+            0.49,
+            0.84
+          ],
+          "confidence": 0.95
+        },
+        {
+          "block": "obsidian",
+          "box": [
+            0.45,
+            0.6,
+            0.49,
+            0.7
+          ],
+          "confidence": 0.9
+        },
+        {
+          "block": "slime_block",
+          "box": [
+            0.51,
+            0.36,
+            0.54,
+            0.49
+          ],
+          "confidence": 0.88
+        }
+      ],
+      "blocks": [],
+      "clouds": null,
+      "biomes": [],
+      "scene_summary": "High aerial oblique view of a massive perimeter quarry excavation in Minecraft, displaying exposed stone, lava patches, redstone/slime flying machine contraptions, and surrounding plains/hills terrain.",
+      "limitations": [
+        "Distant perspective prevents accurate single-block grid coordinate determination.",
+        "Custom UI icon overlays obscure portions of the view."
+      ],
+      "structures": []
+    }
+  },
+  "provider_errors": {},
+  "evidence": {
+    "origin_corners": null,
+    "textures": [],
+    "biomes": [],
+    "structures": [],
+    "clouds": [],
+    "rejected": [
+      {
+        "provider": "Groq",
+        "reason": "No shared calibrated grid"
+      },
+      {
+        "provider": "Gemini",
+        "reason": "No shared calibrated grid"
+      },
+      {
+        "reason": "Providers lack a shared calibrated origin"
+      }
+    ],
+    "block_disagreements": 0,
+    "offsets": []
+  },
+  "run_directory": "C:\\Users\\Lenovo\\Downloads\\NEXUS_COMPLETE_FEATURE_BUILD\\source\\projects\\nexus_5grg_zyh",
+  "notes": [
+    "No aligned overhead view confirmed by vision providers",
+    "No block lattice could be verified. Use an original, full-resolution Minecraft view with nearby visible block faces or an aligned overhead view. A distant landscape may contain too little pixel detail for a coordinate search."
+  ],
+  "vision_diagnostics": {
+    "regions": 3,
+    "quads_tested": 0,
+    "matched_faces": 0
+  },
+  "source_view": null,
+  "coordsfinder": {
+    "status": "failed",
+    "detail": "No calibrated texture matches. Supply canonical PNGs in assets/vanilla and use a clear grid view.",
+    "matches": [],
+    "truncated": false
+  },
+  "cloudfinder": {
+    "status": "skipped: no agreed usable cloud mask"
+  },
+  "seedmapper": {
+    "status": "skipped: no candidates",
+    "results": []
+  },
+  "candidates": [],
+  "top_tied": 0,
+  "verification": "No candidate"
+}

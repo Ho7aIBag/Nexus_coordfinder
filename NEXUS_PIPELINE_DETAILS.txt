@@ -1,0 +1,853 @@
+﻿NEXUS PIPELINE DETAILS
+
+
+========== IMPORTS AND GLOBAL CONFIGURATION ==========
+1: 
+2: from __future__ import annotations
+3: 
+4: import sys
+5: import os
+6: import json
+7: import re
+8: import base64
+9: import subprocess
+10: import tempfile
+11: import importlib.util
+12: import traceback
+13: 
+14: from pathlib import Path
+15: from io import BytesIO
+16: from concurrent.futures import ThreadPoolExecutor, as_completed
+17: 
+18: import requests
+19: from PIL import Image
+20: 
+21: from PySide6.QtCore import Qt, QThread, Signal
+22: from PySide6.QtGui import QPixmap
+23: from PySide6.QtWidgets import (
+24:     QApplication, QMainWindow, QWidget,
+25:     QVBoxLayout, QHBoxLayout, QGridLayout,
+26:     QPushButton, QLabel, QFileDialog,
+27:     QLineEdit, QMessageBox, QTextEdit,
+28:     QComboBox, QSpinBox, QGroupBox,
+29:     QFormLayout, QProgressBar, QSplitter,
+30:     QScrollArea, QSizePolicy
+31: )
+32: 
+33: ROOT = Path(__file__).resolve().parent
+34: ENGINES = ROOT / "engines"
+35: CONFIG_PATH = ROOT / "nexus_config.json"
+36: 
+37: DEFAULT_SEED = -4783920156847361029
+38: 
+39: DEFAULTS = {
+40:     "gemini_api_key": "",
+41:     "groq_api_key": "",
+42:     "gemini_model": "gemini-3.8-flash",
+43:     "groq_model": "qwen/qwen3.8-27b",
+44:     "seed": str(DEFAULT_SEED),
+45:     "x_min": -100000,
+46:     "x_max": 100000,
+47:     "y_min": -64,
+48:     "y_max": 320,
+49:     "z_min": -100000,
+50:     "z_max": 100000,
+51:     "threads": max(1, min(8, os.cpu_count() or 4)),
+52:     "spawn_range": 10000
+53: }
+54: 
+55: SYSTEM_PROMPT = """You are an advanced Minecraft Java screenshot terrain-analysis system.
+56: 
+57: Your task is to extract VISUAL EVIDENCE, not invent world coordinates.
+58: 
+59: Return exactly one valid JSON object with these keys:
+60: 
+61: {
+62:  "scene_summary": "",
+63:  "perspective": "top_down|oblique|first_person|unknown",
+64:  "visible_blocks": [],
+65:  "texture_observations": [],
+66:  "offset_observations": [],
+67:  "cloud_pattern": null,
+68:  "landmarks": [],
+69:  "limitations": [],
+70:  "grid_anchor": null,
+71:  "image_regions": []
+72: }
+73: 
+74: ANALYSIS PROCEDURE:
+75: 
+76: 1. Inspect the complete screenshot.
+77: 2. Identify the actual Minecraft viewport.
+78: 3. Separate sky, terrain, water, vegetation and graphical overlays.
+79: 4. Identify unobstructed terrain regions.
+80: 5. Examine visible block boundaries and top faces.
+81: 6. Identify repeated block textures and distinguishable variants.
+82: 7. Estimate perspective and visible grid directions.
+83: 8. Report only observations supported by visible evidence.
+84: 
+85: OVERLAY HANDLING:
+86: 
+87: - Black floating icons, markers, HUD elements and mod overlays are not terrain.
+88: - Ignore these objects when identifying blocks.
+89: - Do not interpret marker icons as blocks.
+90: - Analyze unobstructed terrain even when other parts are obscured.
+91: - Do not claim that an entire screenshot is unusable because some regions are covered.
+92: - Record obscured regions in limitations.
+93: 
+94: GRID CALIBRATION:
+95: 
+96: - Before reporting block offsets, identify a clearly visible reference block.
+97: - Use that block as the local origin (0,0,0).
+98: - Report the origin and coordinate convention in grid_anchor.
+99: - Identify visible grid directions from repeated block edges.
+100: - X and Z represent local horizontal block-grid directions.
+101: - Y represents vertical block layers.
+102: - Do not confuse image pixels with Minecraft blocks.
+103: - Do not assume screen-right is always world-east.
+104: - If perspective prevents reliable grid calibration, leave observations empty.
+105: - Never invent a grid origin.
+106: 
+107: TEXTURE OBSERVATIONS:
+108: 
+109: Each observation must have:
+110: {
+111:  "x": 0,
+112:  "y": 0,
+113:  "z": 0,
+114:  "variant": 0,
+115:  "face": "top",
+116:  "block": "stone",
+117:  "confidence": 0.9,
+118:  "evidence": "specific visible evidence"
+119: }
+120: 
+121: Rules:
+122: - Coordinates are relative to grid_anchor.
+123: - Only use clearly identifiable block-grid positions.
+124: - Use variant 0, 1, 2 or 3.
+125: - Face must be top or side.
+126: - Do not infer invisible block faces.
+127: - Do not report uncertain texture variants.
+128: - Prefer multiple observations from a coherent terrain region.
+129: - Never fabricate coordinates to fill the output.
+130: 
+131: OFFSET OBSERVATIONS:
+132: 
+133: Each observation:
+134: {
+135:  "x": 0,
+136:  "y": 0,
+137:  "z": 0,
+138:  "offx": 0,
+139:  "offy": 0,
+140:  "offz": 0,
+141:  "confidence": 0.9,
+142:  "block": "stone",
+143:  "evidence": "specific visible evidence"
+144: }
+145: 
+146: Only report offsets when directly supported by visible geometry.
+147: Do not use estimated camera position as a block offset.
+148: 
+149: IMAGE REGIONS:
+150: 
+151: Describe useful visible regions using:
+152: {
+153:  "name": "central stone excavation",
+154:  "type": "terrain",
+155:  "description": "visible evidence",
+156:  "visibility": "clear|partial|obscured",
+157:  "confidence": 0.9
+158: }
+159: 
+160: CLOUD ANALYSIS:
+161: 
+162: - Ordinary perspective clouds are not top-down cloud maps.
+163: - Never manufacture cloud pixels.
+164: - Return null unless a valid cloud texture pattern is genuinely identifiable.
+165: 
+166: CONFIDENCE:
+167: 
+168: - 0.95-1.00: exceptionally clear visual evidence.
+169: - 0.85-0.94: strong identifiable evidence.
+170: - 0.70-0.84: partial evidence.
+171: - Below 0.70: do not report as a coordinate observation.
+172: 
+173: IMPORTANT:
+174: A useful scene description is better than fabricated coordinates.
+175: If the screenshot does not support block-grid calibration, explicitly explain why.
+176: Return JSON only."""
+177: 
+178: 
+179: def load_config():
+180:     try:
+
+========== VISION PARSING AND OBSERVATION FUSION ==========
+250:     except (KeyError, TypeError, ValueError):
+251:         return False
+252: 
+253: 
+254: def valid_cloud_pattern(cp):
+255:     if not isinstance(cp, dict):
+256:         return False
+257: 
+258:     rows = cp.get("rows")
+259: 
+260:     if not isinstance(rows, list) or len(rows) < 2:
+261:         return False
+262: 
+263:     if not all(
+264:         isinstance(r, str)
+265:         and len(r) > 0
+266:         and set(r) <= set("10?")
+267:         for r in rows
+268:     ):
+269:         return False
+270: 
+271:     if len({len(r) for r in rows}) != 1:
+272:         return False
+273: 
+274:     try:
+275:         return (
+276:             len(rows[0]) >= 2
+277:             and 0 <= float(cp.get("confidence", 0)) <= 1
+278:         )
+279:     except (ValueError, TypeError):
+280:         return False
+281: 
+282: 
+283: def call_groq(image_bytes, cfg):
+284:     key = cfg["groq_api_key"].strip()
+285: 
+286:     if not key:
+287:         raise RuntimeError("Groq API key is empty.")
+288: 
+289:     payload = {
+290:         "model": cfg["groq_model"].strip(),
+291:         "temperature": 0.1,
+292:         "max_completion_tokens": 6000,
+293:         "response_format": {"type": "json_object"},
+294:         "messages": [{
+295:             "role": "user",
+296:             "content": [
+297:                 {
+298:                     "type": "text",
+299:                     "text": SYSTEM_PROMPT
+300:                 },
+301:                 {
+302:                     "type": "image_url",
+303:                     "image_url": {
+304:                         "url": "data:image/png;base64,"
+305:                         + base64.b64encode(image_bytes).decode("ascii"),
+306:                         "detail": "high"
+307:                     }
+308:                 }
+309:             ]
+310:         }]
+311:     }
+312: 
+313:     response = requests.post(
+314:         "https://api.groq.com/openai/v1/chat/completions",
+315:         headers={"Authorization": "Bearer " + key},
+316:         json=payload,
+317:         timeout=180
+318:     )
+319: 
+320:     if not response.ok:
+321:         try:
+322:             detail = response.json()
+323:         except Exception:
+324:             detail = response.text[:2000]
+325:         raise RuntimeError(f"Groq HTTP {response.status_code}: {detail}")
+326: 
+327:     return parse_json_response(
+328:         response.json()["choices"][0]["message"]["content"]
+329:     )
+330: 
+331: 
+332: def call_gemini(image_bytes, cfg):
+333:     key = cfg["gemini_api_key"].strip()
+334: 
+335:     if not key:
+336:         raise RuntimeError("Gemini API key is empty.")
+337: 
+338:     model = cfg["gemini_model"].strip()
+339: 
+340:     if not re.fullmatch(r"[A-Za-z0-9._-]+", model):
+341:         raise ValueError("Invalid Gemini model ID.")
+342: 
+343:     url = (
+344:         "https://generativelanguage.googleapis.com/v1beta/models/"
+345:         + model + ":generateContent"
+346:     )
+347: 
+348:     payload = {
+349:         "contents": [{
+350:             "parts": [
+351:                 {"text": SYSTEM_PROMPT},
+352:                 {
+353:                     "inline_data": {
+354:                         "mime_type": "image/png",
+355:                         "data": base64.b64encode(
+356:                             image_bytes
+357:                         ).decode("ascii")
+358:                     }
+359:                 }
+360:             ]
+361:         }],
+362:         "generationConfig": {
+363:             "temperature": 0.1,
+364:             "responseMimeType": "application/json"
+365:         }
+366:     }
+367: 
+368:     response = requests.post(
+369:         url,
+370:         headers={"x-goog-api-key": key},
+371:         json=payload,
+372:         timeout=180
+373:     )
+374: 
+375:     if not response.ok:
+376:         try:
+377:             detail = response.json().get("error", {}).get("message", "")
+378:         except Exception:
+379:             detail = ""
+380: 
+381:         raise RuntimeError(
+382:             f"Gemini HTTP {response.status_code}: {detail or response.reason}"
+383:         )
+384: 
+385:     parts = response.json()["candidates"][0]["content"]["parts"]
+386: 
+387:     return parse_json_response(
+388:         "".join(p.get("text", "") for p in parts)
+389:     )
+390: 
+391: 
+392: def fuse_observations(results, enabled_names):
+393:     good = {
+394:         "texture_observations": [],
+395:         "offset_observations": [],
+396:         "cloud_pattern": None
+397:     }
+398: 
+399:     if len(enabled_names) == 2:
+400:         a = results[enabled_names[0]]
+401:         b = results[enabled_names[1]]
+402: 
+403:         def index(doc, offsets=False):
+404:             rows = doc.get(
+405:                 "offset_observations" if offsets
+406:                 else "texture_observations", []
+407:             )
+408: 
+409:             output = {}
+410: 
+411:             for o in rows if isinstance(rows, list) else []:
+412:                 if not validate_observation(o, offsets):
+413:                     continue
+414: 
+415:                 fields = (
+416:                     ("x", "y", "z", "offx", "offy", "offz")
+417:                     if offsets else ("x", "y", "z", "variant")
+418:                 )
+419: 
+420:                 key = tuple(int(o[k]) for k in fields)
+421: 
+422:                 if not offsets:
+423:                     key += (o["face"],)
+424: 
+425:                 output[key] = o
+426: 
+427:             return output
+428: 
+429:         for category, offsets in (
+430:             ("texture_observations", False),
+431:             ("offset_observations", True)
+432:         ):
+433:             ia = index(a, offsets)
+434:             ib = index(b, offsets)
+435: 
+436:             for key in sorted(set(ia).intersection(ib)):
+437:                 oa = ia[key]
+438:                 ob = ib[key]
+439: 
+440:                 confidence = min(
+441:                     float(oa.get("confidence", 0)),
+442:                     float(ob.get("confidence", 0))
+443:                 )
+444: 
+445:                 if confidence >= 0.60:
+446:                     merged = dict(oa)
+447:                     merged["confidence"] = confidence
+448:                     merged["provider_agreement"] = True
+449:                     good[category].append(merged)
+450: 
+451:         pa = a.get("cloud_pattern")
+452:         pb = b.get("cloud_pattern")
+453: 
+454:         if (
+455:             valid_cloud_pattern(pa)
+456:             and valid_cloud_pattern(pb)
+457:             and pa["rows"] == pb["rows"]
+458:             and min(
+459:                 float(pa["confidence"]),
+460:                 float(pb["confidence"])
+461:             ) >= 0.65
+462:         ):
+463:             good["cloud_pattern"] = pa
+464: 
+465:     else:
+466:         doc = results[enabled_names[0]]
+467: 
+468:         good["texture_observations"] = [
+469:             dict(o, provider_agreement=False)
+470:             for o in doc.get("texture_observations", [])
+471:             if validate_observation(o)
+472:             and float(o.get("confidence", 0)) >= 0.82
+473:         ]
+474: 
+475:         good["offset_observations"] = [
+476:             dict(o, provider_agreement=False)
+477:             for o in doc.get("offset_observations", [])
+478:             if validate_observation(o, True)
+479:             and float(o.get("confidence", 0)) >= 0.82
+480:         ]
+481: 
+482:         cp = doc.get("cloud_pattern")
+483: 
+484:         if (
+485:             valid_cloud_pattern(cp)
+486:             and float(cp["confidence"]) >= 0.82
+487:         ):
+488:             good["cloud_pattern"] = cp
+489: 
+490:     return good
+491: 
+492: 
+493: def make_coords_config(fused, cfg):
+494:     textures = fused["texture_observations"]
+495:     offsets = fused["offset_observations"]
+496: 
+497:     if not textures and not offsets:
+498:         raise RuntimeError(
+499:             "No validated CoordsFinder observations."
+500:         )
+501: 
+502:     lines = [
+503:         "algorithm = Vanilla-3",
+504:         "scanOrder = spiral",
+505:         "directions = [0, 90, 180, 270]",
+506:         f"xRange = ({cfg['x_min']}, {cfg['x_max']})",
+507:         f"yRange = ({cfg['y_min']}, {cfg['y_max']})",
+508:         f"zRange = ({cfg['z_min']}, {cfg['z_max']})",
+509:         "errorTolerance = 0",
+510:         "cpuTileSize = (1024, 1024)",
+511:         "gpuTileSize = (2048, 2048)",
+512:         "verbose = false",
+513:         "",
+514:         "[filter]"
+515:     ]
+516: 
+517:     for o in textures:
+518:         face = o["face"]
+519: 
+520:         suffix = (
+521:             "" if face == "top"
+522:             else " side" if face == "side"
+523:             else " " + face
+524:         )
+525: 
+526:         lines.append(
+527:             f"{o['x']} {o['y']} {o['z']} | "
+528:             f"{o['variant']}{suffix}"
+529:         )
+530: 
+
+========== GUI AND CONFIGURATION ==========
+875:         self.resize(1400, 900)
+876:         self.setMinimumSize(900, 600)
+877: 
+878:         self.cfg = load_config()
+879:         self.image_bytes = None
+880:         self.worker = None
+881:         self._preview_pixmap = None
+882: 
+883:         central = QWidget()
+884:         root = QVBoxLayout(central)
+885:         root.setContentsMargins(12, 8, 12, 12)
+886:         root.setSpacing(8)
+887: 
+888:         title = QLabel("NEXUS / COORDINATE FINDER")
+889:         title.setAlignment(Qt.AlignCenter)
+890:         title.setStyleSheet(
+891:             "font-size:25px;font-weight:700;padding:8px"
+892:         )
+893:         root.addWidget(title)
+894: 
+895:         root.addWidget(QLabel(
+896:             f"Minecraft Java 26.4 | Seed: {self.cfg['seed']}"
+897:         ))
+898: 
+899:         split = QSplitter(Qt.Horizontal)
+900:         split.setChildrenCollapsible(False)
+901:         split.setHandleWidth(8)
+902: 
+903:         # LEFT PANEL: independently scrollable
+904:         left_scroll = QScrollArea()
+905:         left_scroll.setWidgetResizable(True)
+906:         left_scroll.setFrameShape(QScrollArea.NoFrame)
+907:         left_scroll.setHorizontalScrollBarPolicy(
+908:             Qt.ScrollBarAlwaysOff
+909:         )
+910: 
+911:         left = QWidget()
+912:         left.setMinimumWidth(380)
+913:         left.setSizePolicy(
+914:             QSizePolicy.Expanding,
+915:             QSizePolicy.Preferred
+916:         )
+917: 
+918:         ll = QVBoxLayout(left)
+919:         ll.setContentsMargins(10, 8, 12, 12)
+920:         ll.setSpacing(10)
+921: 
+922:         providers = QGroupBox("Vision providers")
+923:         pf = QFormLayout(providers)
+924:         pf.setVerticalSpacing(10)
+925:         pf.setHorizontalSpacing(10)
+926: 
+927:         self.gemini_key = QLineEdit(
+928:             self.cfg["gemini_api_key"]
+929:         )
+930:         self.gemini_key.setEchoMode(QLineEdit.Password)
+931: 
+932:         self.groq_key = QLineEdit(
+933:             self.cfg["groq_api_key"]
+934:         )
+935:         self.groq_key.setEchoMode(QLineEdit.Password)
+936: 
+937:         self.gemini_model = QLineEdit(
+938:             self.cfg["gemini_model"]
+939:         )
+940:         self.groq_model = QLineEdit(
+941:             self.cfg["groq_model"]
+942:         )
+943: 
+944:         pf.addRow("Gemini API key", self.gemini_key)
+945:         pf.addRow("Gemini model", self.gemini_model)
+946:         pf.addRow("Groq API key", self.groq_key)
+947:         pf.addRow("Groq model", self.groq_model)
+948: 
+949:         ll.addWidget(providers)
+950: 
+951:         self.provider_mode = QComboBox()
+952:         self.provider_mode.addItems([
+953:             "Both (recommended)",
+954:             "Gemini only",
+955:             "Groq only"
+956:         ])
+957: 
+958:         ll.addWidget(QLabel("Active vision providers"))
+959:         ll.addWidget(self.provider_mode)
+960: 
+961:         search = QGroupBox(
+962:             "Search bounds - end coordinates exclusive"
+963:         )
+964: 
+965:         grid = QGridLayout(search)
+966:         grid.setHorizontalSpacing(8)
+967:         grid.setVerticalSpacing(10)
+968: 
+969:         self.bounds = {}
+970: 
+971:         fields = [
+972:             ("x_min", "X minimum"),
+973:             ("x_max", "X maximum"),
+974:             ("y_min", "Y minimum"),
+975:             ("y_max", "Y maximum"),
+976:             ("z_min", "Z minimum"),
+977:             ("z_max", "Z maximum")
+978:         ]
+979: 
+980:         for i, (key, label) in enumerate(fields):
+981:             edit = QLineEdit(str(self.cfg[key]))
+982:             edit.setMinimumWidth(90)
+983:             edit.setMinimumHeight(34)
+984: 
+985:             grid.addWidget(
+986:                 QLabel(label),
+987:                 i // 2,
+988:                 (i % 2) * 2
+989:             )
+990: 
+991:             grid.addWidget(
+992:                 edit,
+993:                 i // 2,
+994:                 (i % 2) * 2 + 1
+995:             )
+996: 
+997:             self.bounds[key] = edit
+998: 
+999:         grid.addWidget(QLabel("CPU threads"), 3, 0)
+1000: 
+1001:         self.threads = QSpinBox()
+1002:         self.threads.setRange(1, 256)
+1003:         self.threads.setValue(int(self.cfg["threads"]))
+1004:         grid.addWidget(self.threads, 3, 1)
+1005: 
+1006:         grid.addWidget(QLabel("Cloud spawn range"), 3, 2)
+1007: 
+1008:         self.spawn = QSpinBox()
+1009:         self.spawn.setRange(256, 30000000)
+1010:         self.spawn.setValue(int(self.cfg["spawn_range"]))
+1011:         grid.addWidget(self.spawn, 3, 3)
+1012: 
+1013:         ll.addWidget(search)
+1014: 
+1015:         self.seed = QLineEdit(str(self.cfg["seed"]))
+1016:         self.seed.setMinimumHeight(36)
+1017: 
+1018:         ll.addWidget(QLabel("World seed"))
+1019:         ll.addWidget(self.seed)
+1020: 
+1021:         self.save_btn = QPushButton("Save settings")
+1022:         self.save_btn.clicked.connect(self.save_settings)
+1023:         ll.addWidget(self.save_btn)
+1024: 
+1025:         self.upload_btn = QPushButton("Upload screenshot")
+1026:         self.upload_btn.setMinimumHeight(42)
+1027:         self.upload_btn.clicked.connect(self.upload)
+1028:         ll.addWidget(self.upload_btn)
+1029: 
+1030:         self.paste_btn = QPushButton("Paste screenshot")
+1031:         self.paste_btn.setMinimumHeight(42)
+1032:         self.paste_btn.clicked.connect(self.paste)
+1033:         ll.addWidget(self.paste_btn)
+1034: 
+1035:         self.preview = QLabel(
+1036:             "Upload or paste a Minecraft screenshot"
+1037:         )
+1038:         self.preview.setAlignment(Qt.AlignCenter)
+1039:         self.preview.setMinimumSize(300, 200)
+1040:         self.preview.setSizePolicy(
+1041:             QSizePolicy.Expanding,
+1042:             QSizePolicy.Expanding
+1043:         )
+1044:         self.preview.setStyleSheet(
+1045:             "border:1px solid #777;border-radius:8px"
+1046:         )
+1047: 
+1048:         ll.addWidget(self.preview, 1)
+1049: 
+1050:         self.run_btn = QPushButton(
+1051:             "ANALYSE + FIND COORDINATES"
+1052:         )
+1053:         self.run_btn.setMinimumHeight(48)
+1054:         self.run_btn.clicked.connect(self.start_analysis)
+1055:         ll.addWidget(self.run_btn)
+1056: 
+1057:         left_scroll.setWidget(left)
+1058:         split.addWidget(left_scroll)
+1059: 
+1060:         # RIGHT PANEL
+1061:         right = QWidget()
+1062:         right.setMinimumWidth(350)
+1063: 
+1064:         rr = QVBoxLayout(right)
+1065:         rr.setContentsMargins(8, 8, 8, 8)
+1066: 
+1067:         self.status = QLabel(
+1068:             "Ready - no screenshot analysed yet."
+1069:         )
+1070:         self.status.setWordWrap(True)
+1071:         rr.addWidget(self.status)
+1072: 
+1073:         self.progress = QProgressBar()
+1074:         self.progress.setRange(0, 0)
+1075:         self.progress.hide()
+1076:         rr.addWidget(self.progress)
+1077: 
+1078:         self.output = QTextEdit()
+1079:         self.output.setReadOnly(True)
+1080:         rr.addWidget(self.output, 1)
+1081: 
+1082:         split.addWidget(right)
+1083: 
+1084:         split.setStretchFactor(0, 4)
+1085:         split.setStretchFactor(1, 6)
+1086:         split.setSizes([480, 720])
+1087: 
+1088:         root.addWidget(split, 1)
+1089: 
+1090:         self.setCentralWidget(central)
+1091: 
+1092:         self.setStyleSheet("""
+1093:             QMainWindow {
+1094:                 background: #171a21;
+1095:                 color: #e8eaf0;
+1096:             }
+1097: 
+1098:             QWidget {
+1099:                 color: #e8eaf0;
+1100:             }
+1101: 
+1102:             QGroupBox {
+1103:                 border: 1px solid #4b5563;
+1104:                 border-radius: 8px;
+1105:                 margin-top: 8px;
+1106:                 padding: 10px;
+1107:             }
+1108: 
+1109:             QGroupBox::title {
+1110:                 subcontrol-origin: margin;
+1111:                 left: 10px;
+1112:                 padding: 0 5px;
+1113:             }
+1114: 
+1115:             QLineEdit, QTextEdit, QComboBox, QSpinBox {
+1116:                 background: #242a35;
+1117:                 border: 1px solid #596273;
+1118:                 border-radius: 5px;
+1119:                 padding: 7px;
+1120:                 min-height: 28px;
+1121:             }
+1122: 
+1123:             QPushButton {
+1124:                 background: #315b9a;
+1125:                 border: 0;
+1126:                 border-radius: 6px;
+1127:                 padding: 10px;
+1128:                 font-weight: 600;
+1129:             }
+1130: 
+1131:             QPushButton:hover {
+1132:                 background: #4275bd;
+1133:             }
+1134: 
+1135:             QPushButton:disabled {
+1136:                 background: #424956;
+1137:             }
+1138: 
+1139:             QScrollArea {
+1140:                 border: none;
+1141:             }
+1142:         """)
+1143: 
+1144:         self._refresh_engine_status()
+1145: 
+1146:     def _refresh_engine_status(self):
+1147:         checks = []
+1148: 
+1149:         for name, path in [
+1150:             (
+
+========== ANALYSIS START AND INPUT HANDLING ==========
+1240:         try:
+1241:             img = Image.open(data).convert("RGB")
+1242: 
+1243:             out = BytesIO()
+1244:             img.save(out, format="PNG")
+1245: 
+1246:             self.image_bytes = out.getvalue()
+1247: 
+1248:             pix = QPixmap()
+1249:             pix.loadFromData(self.image_bytes)
+1250: 
+1251:             self._preview_pixmap = pix
+1252:             self._fit_preview()
+1253: 
+1254:             self.output.setText(
+1255:                 f"Screenshot loaded: {img.width} x {img.height} pixels."
+1256:             )
+1257: 
+1258:         except Exception as error:
+1259:             QMessageBox.warning(
+1260:                 self, "Image error", str(error)
+1261:             )
+1262: 
+1263:     def upload(self):
+1264:         path, _ = QFileDialog.getOpenFileName(
+1265:             self,
+1266:             "Minecraft screenshot",
+1267:             "",
+1268:             "Images (*.png *.jpg *.jpeg *.webp)"
+1269:         )
+1270: 
+1271:         if path:
+1272:             self.set_image(
+1273:                 BytesIO(Path(path).read_bytes())
+1274:             )
+1275: 
+1276:     def paste(self):
+1277:         image = QApplication.clipboard().image()
+1278: 
+1279:         if image.isNull():
+1280:             QMessageBox.warning(
+1281:                 self,
+1282:                 "Clipboard",
+1283:                 "Clipboard does not contain an image."
+1284:             )
+1285:             return
+1286: 
+1287:         data = BytesIO()
+1288:         image.save(data, "PNG")
+1289:         data.seek(0)
+1290: 
+1291:         self.set_image(data)
+1292: 
+1293:     def start_analysis(self):
+1294:         if not self.image_bytes:
+1295:             QMessageBox.warning(
+1296:                 self,
+1297:                 "NEXUS",
+1298:                 "Upload or paste a screenshot first."
+1299:             )
+1300:             return
+1301: 
+1302:         try:
+1303:             cfg = self.collect_config()
+1304:         except Exception as error:
+1305:             QMessageBox.warning(
+1306:                 self, "Settings", str(error)
+1307:             )
+1308:             return
+1309: 
+1310:         mode = self.provider_mode.currentText()
+1311: 
+1312:         providers = (
+1313:             ["Gemini", "Groq"]
+1314:             if mode.startswith("Both")
+1315:             else ["Gemini"]
+1316:             if mode.startswith("Gemini")
+1317:             else ["Groq"]
+1318:         )
+1319: 
+1320:         for provider in providers:
+1321:             if not cfg[provider.lower() + "_api_key"]:
+1322:                 QMessageBox.warning(
+1323:                     self,
+1324:                     "API key",
+1325:                     f"Enter the {provider} API key."
+1326:                 )
+1327:                 return
+1328: 
+1329:         self.cfg = cfg
+1330:         self.run_btn.setEnabled(False)
+1331:         self.progress.show()
+1332:         self.status.setText("Starting analysis...")
+1333: 
+1334:         self.worker = AnalysisWorker(
+1335:             self.image_bytes,
+1336:             cfg,
+1337:             providers
+1338:         )
+1339: 
+1340:         self.worker.progress.connect(self.status.setText)
+1341:         self.worker.completed.connect(self.finished)
+1342:         self.worker.failed.connect(self.failed)
+1343:         self.worker.start()
+1344: 
+1345:     def finished(self, report):
