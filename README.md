@@ -4,7 +4,7 @@ A desktop tool for exploring possible Minecraft Java world coordinates from
 screenshots. NEXUS combines AI vision, local block-texture matching, and three
 analysis engines in one interface.
 
-[Download the latest release](https://github.com/devloper101/Nexus_coordfinder/releases/latest)
+[Download the latest release](https://github.com/Ho7aIBag/Nexus_coordfinder/releases/latest)
 
 ## What it does
 
