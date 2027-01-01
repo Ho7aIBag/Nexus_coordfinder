@@ -37,7 +37,8 @@ jobs:
           $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
           cargo build --release --locked --manifest-path engines/CoordsFinder/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake -S engines/SeedMapper/native -B engines/SeedMapper/native/build -G "MinGW Makefiles" "-DCUBIOMES_ROOT=$pwd/engines/SeedMapper/vendor/cubiomes" -DCMAKE_BUILD_TYPE=Release
+          $root = $pwd.Path.Replace('\', '/')
+          cmake -S engines/SeedMapper/native -B engines/SeedMapper/native/build -G "MinGW Makefiles" "-DCUBIOMES_ROOT=$root/engines/SeedMapper/vendor/cubiomes" -DCMAKE_BUILD_TYPE=Release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build engines/SeedMapper/native/build --parallel 4
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
