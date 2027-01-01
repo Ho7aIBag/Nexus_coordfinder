@@ -1,6 +1,8 @@
 Unicode true
 !include "MUI2.nsh"
-!define ROOTDIR "${__FILEDIR__}\.."
+!ifndef ROOTDIR
+  !error "Pass /DROOTDIR with the absolute project directory"
+!endif
 !ifndef VERSION
   !define VERSION "1.0.0"
 !endif
