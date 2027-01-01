@@ -4,6 +4,7 @@ project(nexus_seedmapper C)
 if(NOT DEFINED CUBIOMES_ROOT)
   message(FATAL_ERROR "CUBIOMES_ROOT is required.")
 endif()
+file(TO_CMAKE_PATH "${CUBIOMES_ROOT}" CUBIOMES_ROOT)
 
 if(NOT EXISTS "${CUBIOMES_ROOT}/biomes.h" OR
    NOT EXISTS "${CUBIOMES_ROOT}/generator.h")
@@ -54,9 +55,13 @@ target_compile_features(nexus_seedmapper PRIVATE c_std_11)
 
 if(MINGW)
   target_compile_options(nexus_seedmapper PRIVATE -O3 -fwrapv)
+  target_link_options(nexus_seedmapper PRIVATE -static-libgcc)
   target_link_libraries(nexus_seedmapper PRIVATE m)
 elseif(MSVC)
   message(FATAL_ERROR "Use MinGW-w64 for this build.")
+elseif(UNIX)
+  target_compile_options(nexus_seedmapper PRIVATE -O3 -fwrapv)
+  target_link_libraries(nexus_seedmapper PRIVATE m)
 endif()
 
 set_target_properties(nexus_seedmapper PROPERTIES

@@ -21,7 +21,7 @@ class EvidenceTests(unittest.TestCase):
         providers = {'Test': dict(image_kind='minecraft_view', perspective='oblique',
                                   blocks=[], scan_regions=[], clouds=None)}
         messages = []
-        with patch.object(core, 'ROOT', self.path), \
+        with patch.object(core, 'ROOT', self.path), patch.object(core, 'DATA_ROOT', self.path), \
              patch.object(core, 'analyze_providers', return_value=(providers, {})), \
              patch.object(core, 'run_coords_automatic') as search:
             report = core.analyze(self.data, dict(spawn_range=1000, seed=0), messages.append)
@@ -31,7 +31,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(report['vision_diagnostics']['image_size'], [64, 64])
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=core.ROOT / 'projects')
+        self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name)
         # Synthetic unit-test scene using the actual imported texture reference.
@@ -157,7 +157,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_seed_native_smoke(self):
         adapter = core.load_seed_adapter()
-        with adapter.SeedMapperEngine(seed=-4783920156847361029) as engine:
+        with adapter.SeedMapperEngine(seed=-123456789) as engine:
             self.assertIn('biome', engine.biome_at(1200, 64, -800))
             attempt = engine.structure_attempt(5, 0, 0)
             self.assertIsNotNone(attempt)
@@ -165,7 +165,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_seed_analysis_keeps_unknown_height(self):
         candidates = [dict(x=1200, y=None, z=-800, direction=90, mismatches=0)]
-        result = core.analyze_seed(candidates, dict(biomes=[], structures=[]), -4783920156847361029)
+        result = core.analyze_seed(candidates, dict(biomes=[], structures=[]), -123456789)
         self.assertEqual(result['status'], 'completed')
         row = result['results'][0]
         self.assertIsNone(row['y'])
